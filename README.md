@@ -23,3 +23,9 @@ python -m unittest discover -s tests -p "test_*.py"
 本地自动安装可在插件项目根目录创建 `install-dir.local.txt`（已忽略），以 UTF-8 写入一行现有的 `mods/<客户端版本>` 绝对路径。运行 Python 2.7 的 `python scripts/build_wotmod.py` 会从目录读取客户端版本，打包后校验并替换同名插件。显式指定的客户端版本不一致时停止。移走该配置即可恢复仅打包。
 
 正式发布请使用 **Python 2.7** 编译字节码并以 `ZIP_STORED` 打包（GitHub Actions `release.yml` 已自动通过 `python:2.7-slim` 完成）。
+
+## 偶游盒子安装
+
+退出游戏，下载与客户端版本对应的 .wbp，双击交给偶游坦克世界盒子安装。在「工具 → 增强包管理」中检查履迹战绩助手。WBP 和独立 WOTMOD 包含相同插件，两种方式任选一种。从手动安装切换时请先移出旧版 WOTMOD。
+
+Python 2.7 执行 `scripts/build_wotmod.py` 会同时生成 WOTMOD、WBP 和含两份 SHA-256 的 latest.json。指定 `--package-only` 可只打包，跳过本机安装。无本地目录设置时沿用 release.json 的游戏版本，亦可显式传入插件版本和游戏版本。WBP 使用固定包 ID、GB2312 清单及项目自有预览图。

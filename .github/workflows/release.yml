@@ -19,8 +19,14 @@ jobs:
           curl -fsS --retry 3 "https://wot-cdn.ly.run/plugin/releases/$file" -o "$file"
           echo "$(jq -r .sha256 release.json)  $file" | sha256sum -c -
           unzip -t "$file"
+          wbp="bklab.wot.stats_${GITHUB_REF_NAME#v}_$(jq -r .wotVersion release.json).wbp"
+          test "$wbp" = "$(jq -r .wbp.fileName release.json)"
+          curl -fsS --retry 3 "https://wot-cdn.ly.run/plugin/releases/$wbp" -o "$wbp"
+          echo "$(jq -r .wbp.sha256 release.json)  $wbp" | sha256sum -c -
+          unzip -t "$wbp"
+          unzip -p "$wbp" "Files/$file" | cmp - "$file"
           cp release.json latest.json
       - name: 发布与国服 CDN 一致的安装包
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "履迹 · 战绩助手 $GITHUB_REF_NAME" *.wotmod latest.json
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "履迹 · 战绩助手 $GITHUB_REF_NAME" *.wotmod *.wbp latest.json

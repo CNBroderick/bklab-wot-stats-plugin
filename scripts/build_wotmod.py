@@ -10,6 +10,7 @@ import io
 import json
 import os
 import py_compile
+import re
 import shutil
 import sys
 import tempfile
@@ -58,7 +59,44 @@ def install_local(package, folder, digest):
             os.remove(tmp)
 
 
-def build(version=DEFAULT_VERSION, wot_version='1.x.x.x'):
+# 固定的履迹包标识，升级版本时保持不变。
+WBP_ID = 'B51B3292073D48D486E5CAC76EB921A3'
+
+
+def build_wbp(package, version, client):
+    if not re.match(r'^\d+\.\d+\.\d+\Z', version) or not re.match(r'^\d+(?:\.\d+){3}\Z', client):
+        raise ValueError('Expected numeric mod and client versions')
+    mod = 'bklab.wot.stats_{0}.wotmod'.format(version)
+    if os.path.basename(package) != mod:
+        raise ValueError('Unexpected mod filename')
+    name = 'bklab.wot.stats_{0}_{1}.wbp'.format(version, client)
+    path = os.path.join(os.path.dirname(package), name)
+    xml = u"""<?xml version="1.0" encoding="gb2312"?>
+<Package>
+  <ID>{0}</ID>
+  <Name>履迹战绩助手 v{1}</Name>
+  <Version>{2}</Version>
+  <Author>Broderick</Author>
+  <Url><![CDATA[https://wot.ly.run/]]></Url>
+  <Summary><![CDATA[自动导出战绩，支持云端同步、一键登录、战斗详情和银币分析。默认仅保存在本机。]]></Summary>
+  <EscapePath>
+    <File Name="mods\\{2}\\{3}"/>
+  </EscapePath>
+  <KeepPath></KeepPath>
+  <FileList></FileList>
+</Package>
+""".format(WBP_ID, version, client, mod)
+    with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(package, 'Files/' + mod)
+        zf.write(os.path.join(ROOT, 'scripts', 'wbpimg.jpg'), 'wbpimg.jpg')
+        zf.writestr('wbpinfo', xml.replace('\n', '\r\n').encode('gb2312'))
+    digest = sha256_file(path)
+    print('[build] {0} sha256={1}'.format(name, digest))
+    return {'fileName': name, 'sha256': digest, 'size': os.path.getsize(path),
+            'downloadUrl': 'https://wot-cdn.ly.run/plugin/releases/' + name}
+
+
+def build(version=DEFAULT_VERSION, wot_version='1.x.x.x', install=True):
     setting = os.path.join(ROOT, 'install-dir.local.txt')
     if version != DEFAULT_VERSION:
         raise ValueError('Version must match meta.xml')
@@ -75,6 +113,11 @@ def build(version=DEFAULT_VERSION, wot_version='1.x.x.x'):
             wot_version = os.path.basename(folder)
         if wot_version != os.path.basename(folder):
             raise ValueError('Client version differs from install-dir.local.txt')
+    if wot_version == '1.x.x.x':
+        with open(os.path.join(ROOT, 'release.json')) as f:
+            wot_version = json.load(f)['wotVersion']
+    if sys.version_info[:2] != (2, 7):
+        raise RuntimeError('Packaging requires Python 2.7')
     if not os.path.isdir(DIST):
         os.makedirs(DIST)
     mod_name = 'bklab.wot.stats_{0}.wotmod'.format(version)
@@ -97,6 +140,7 @@ def build(version=DEFAULT_VERSION, wot_version='1.x.x.x'):
     digest = sha256_file(out_path)
     latest = {
         'version': version,
+        'wbp': build_wbp(out_path, version, wot_version),
         'wotVersion': wot_version,
         'fileName': mod_name,
         'downloadUrl': 'https://wot-cdn.ly.run/plugin/releases/{0}'.format(mod_name),
@@ -108,12 +152,11 @@ def build(version=DEFAULT_VERSION, wot_version='1.x.x.x'):
     with open(latest_path, 'w') as f:
         json.dump(latest, f, indent=2)
     print('[build] {0} ({1} bytes) sha256={2}'.format(mod_name, latest['size'], digest))
-    if folder:
+    if folder and install:
         install_local(out_path, folder, digest)
     return out_path, latest_path
 
 
 if __name__ == '__main__':
-    ver = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_VERSION
-    wot_ver = sys.argv[2] if len(sys.argv) > 2 else '1.x.x.x'
-    build(ver, wot_ver)
+    args = [a for a in sys.argv[1:] if a != '--package-only']
+    build(*args, install='--package-only' not in sys.argv)
