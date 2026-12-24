@@ -4,7 +4,7 @@
 """
 from __future__ import unicode_literals
 
-from datetime import datetime
+from .cn_time import cn_time
 from .sanitize import to_unicode
 
 
@@ -78,7 +78,7 @@ def render_agents_md(account_id, player_name, dossier_payload=None, dossier_full
 
     display_name = 'Player_Self' if anonymize else to_unicode(player_name or account_id)
     display_id = 'HIDDEN' if anonymize else to_unicode(account_id)
-    now_str = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+    now_str = cn_time().strftime('%Y-%m-%dT%H:%M:%S+08:00')
 
     total_stats = dossier_full.get('getTotalStats') or {}
     rnd_stats = dossier_full.get('getRandomStats') or {}
@@ -132,7 +132,7 @@ def render_agents_md(account_id, player_name, dossier_payload=None, dossier_full
     if not anonymize and clan_info and isinstance(clan_info, (list, tuple)) and clan_info[0]:
         lines.append('- 军团：`{0}`（DBID：`{1}`）'.format(to_unicode(clan_info[0]), to_unicode(account_stats.get('clanDBID', ''))))
     lines.extend([
-        '- 更新时间（UTC）：`{0}`'.format(now_str),
+        '- 更新时间（UTC+08:00）：`{0}`'.format(now_str),
         '- 脱敏状态：`{0}`'.format('已脱敏' if anonymize else '未脱敏'),
         '',
     ])
@@ -307,7 +307,7 @@ def render_agents_md(account_id, player_name, dossier_payload=None, dossier_full
         '| `AGENTS.md` | 生涯汇总、分模式统计、Top 15 主力车、最近 20 场与本说明 | 优先阅读 |',
         '| `dossier_latest.json` | 精简生涯汇总、注册/最后战斗时间（`createdAt`/`lastBattleAt`）、当前资产（银币/金币/债券/全局经验）、军团 | 查账号概况 |',
         '| `dossier_full.json` | 全部模式战绩、单车累计战绩、`payload.vehiclesMeta`（车辆中文名/等级/类型/角色）、已获得勋章 | 查单车/模式明细 |',
-        '| `battles/YYYY-MM.jsonl` | 按月（UTC+8）保存的精简单场流水，每行 1 场 JSON | 查历史趋势、收益统计 |',
+        '| `battles/YYYY-MM.jsonl` | 按月（UTC+08:00）保存的精简单场流水，每行 1 场 JSON | 查历史趋势、收益统计 |',
         '| `raw/<arenaUniqueID>.json` | 单场完整 30 人结算明细 | 仅在复盘指定场次时按需读取，勿全量读入 |',
         '',
         '**关键字段速查（`battles/YYYY-MM.jsonl`）**：`arenaUniqueID`（战斗唯一 ID）、`source`（`live_result` 正常结算 / `service_fetch` 提前退场通知自动补拉 / `battle_results_cache` 手动打开 / `battle_results_disk` 本地缓存补漏 / `replay` 历史录像）、`typeCompDescr`（对照 `dossier_full.json` → `payload.vehiclesMeta`）、`damageDealt`（伤害）、`damageAssisted`（协助合计）、`damageBlockedByArmor`（阻挡）、`credits`（毛收入）、`creditsExpense`（总支出）、`netCredits`（净银币变化）、`creditsBalance`（最新实时场次后的银币余额）。',

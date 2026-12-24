@@ -15,6 +15,7 @@ import time
 from datetime import datetime
 
 from . import __version__
+from .cn_time import cn_time, sync_label
 from .config import atomic_write_text, ensure_dir
 from .history import history_batches, import_body, check_import
 from .markdown_gen import render_agents_md
@@ -77,12 +78,9 @@ def open_folder_native(path, logger=None):
 
 def _month_from_battle_time(battle_time):
     try:
-        if isinstance(battle_time, (int, float)) and battle_time > 0:
-            ts = battle_time / 1000.0 if battle_time > 1e12 else battle_time
-            return datetime.utcfromtimestamp(ts + 8 * 3600).strftime('%Y-%m')
-    except Exception:
-        pass
-    return datetime.utcnow().strftime('%Y-%m')
+        return cn_time(battle_time).strftime('%Y-%m')
+    except (ValueError, TypeError, OverflowError, OSError):
+        return cn_time().strftime('%Y-%m')
 
 
 class StatsExporter(object):
@@ -476,7 +474,7 @@ class StatsExporter(object):
             'hasToken': bool(cfg.get('token')),
             'boundToEmail': bool(cfg.get('boundToEmail', False)),
             'boundEmail': to_unicode(cfg.get('boundEmail') or ''),
-            'lastSyncAt': to_unicode(cfg.get('lastSyncAt') or '从未同步'),
+            'lastSyncAt': sync_label(cfg.get('lastSyncAt')),
             'pendingCount': self.get_pending_count(account_id),
             'history': self._history_state.get(account_id, {}),
         }
@@ -484,7 +482,7 @@ class StatsExporter(object):
     def _mark_synced(self, account_id):
         ts = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')
         self.config.update_account_cfg(account_id, lastSyncAt=ts)
-        return ts
+        return sync_label(ts)
 
     def sync_privacy(self, accountId, visibility, onDone=None):
         ok = False

@@ -13,7 +13,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 
 from bklab_wot_stats.config import PluginConfig
-from bklab_wot_stats.exporter import StatsExporter
+from bklab_wot_stats.exporter import StatsExporter, _month_from_battle_time
+from bklab_wot_stats.cn_time import sync_label
 from bklab_wot_stats.sanitize import extract_battle_summary, sanitize_value
 from bklab_wot_stats.signer import build_canonical_string, sign_plugin_headers
 
@@ -28,6 +29,18 @@ class TestPluginCore(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_china_timezone(self):
+        expected = '2027-01-01 00:00:00 UTC+08:00'
+        for value in ['2026-12-31 16:00:00 UTC', '2026-12-31T16:00:00.000Z',
+                      '2027-01-01T00:00:00+08:00', '2026-12-31T11:00:00-0500',
+                      1798732800, 1798732800000, expected]:
+            self.assertEqual(sync_label(value), expected)
+            self.assertEqual(_month_from_battle_time(value), '2027-01')
+        self.assertEqual(_month_from_battle_time('2026-12-31T15:59:59Z'), '2026-12')
+        self.assertEqual(sync_label(None), '从未同步')
+        self.cfg.update_account_cfg('1', lastSyncAt='2026-12-31 16:00:00 UTC')
+        self.assertEqual(StatsExporter(self.cfg).get_sync_status('1')['lastSyncAt'], expected)
 
     def test_config_survives_box_switch(self):
         self.cfg.update_account_cfg('1', token='fixture', cloudUpload=True, visibility='public')
