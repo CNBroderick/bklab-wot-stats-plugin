@@ -1,0 +1,6 @@
+dist/
+*.pyc
+__pycache__/
+config.json
+.env
+/install-dir.local.txt
