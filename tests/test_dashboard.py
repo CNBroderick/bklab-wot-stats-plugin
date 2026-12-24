@@ -10,6 +10,7 @@ SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 sys.path[:0] = [SRC, os.path.join(SRC, 'gui', 'mods')]
 import mod_bklab_wot_stats as plugin
 from bklab_wot_stats.exporter import StatsExporter
+from bklab_wot_stats.updates import UpdateChecker, available, client_version
 
 
 class Stub(object):
@@ -109,6 +110,57 @@ class TestDashboard(unittest.TestCase):
         self.aid = '2'
         self.finish()
         self.assertFalse(self.urls)
+
+    def test_update_notification_and_downloads(self):
+        base = 'https://wot-cdn.ly.run/plugin/releases/bklab.wot.stats_99.0.1'
+        manifest = {'version': '99.0.1', 'wotVersion': '2.4.2.2', 'downloadUrl': base + '.wotmod',
+                    'wbp': {'downloadUrl': base + '_2.4.2.2.wbp'}}
+        requests = []
+
+        def fetch():
+            requests.append(threading.current_thread() is self.thread)
+            return manifest
+
+        checker = UpdateChecker(fetch)
+        self.state.update(_updates=checker, _game_version=lambda: 'v.2.4.2.2 #1019')
+        vars(plugin).update(self.state)
+        plugin._in_hangar = False
+        plugin._check_update()
+        self.assertFalse(requests)
+        checker.check('v.2.4.2.2 #1019')
+        checker.worker.join(2)
+        plugin._show_update()
+        self.assertFalse(self.messages)
+        plugin._in_hangar = True
+        plugin._check_update()
+        plugin._check_update()
+        self.assertEqual(requests, [False])
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn('v99.0.1', self.messages[0])
+        for kind in ('wbp', 'mod'):
+            self.assertIn('event:bklab:update_' + kind, self.messages[0])
+            plugin._handle_bklab_action('bklab:update_' + kind)
+        self.assertEqual(self.urls, [manifest['wbp']['downloadUrl'], manifest['downloadUrl']])
+
+    def test_update_manifest(self):
+        client = client_version('v.2.4.2.2 #1019')
+        manifest = {'version': '0.0.10', 'wotVersion': client,
+                    'downloadUrl': 'https://wot-cdn.ly.run/plugin/releases/bklab.wot.stats_0.0.10.wotmod'}
+        self.assertEqual(available(manifest, client, '0.0.9')['version'], '0.0.10')
+        self.assertIsNone(available(manifest, '2.4.2.1', '0.0.9'))
+        self.assertIsNone(available(manifest, client, '0.0.10'))
+        self.assertIsNone(available(manifest, client, '0.1.0'))
+        manifest['downloadUrl'] = 'https://example.invalid/other.wotmod'
+        self.assertIsNone(available(manifest, client, '0.0.9'))
+
+    def test_update_offline(self):
+        def unavailable():
+            raise IOError()
+        checker = UpdateChecker(unavailable)
+        checker.check('2.4.2.2')
+        checker.worker.join(2)
+        self.assertIsNone(checker.take_notice())
+        self.assertGreater(checker.next_check, 0)
 
     def test_failed_ticket_opens_home(self):
         self.ticket = None

@@ -11,6 +11,7 @@ from datetime import datetime
 import webbrowser
 
 from bklab_wot_stats import __version__
+from bklab_wot_stats.updates import UpdateChecker
 from bklab_wot_stats.config import PluginConfig, user_config_path
 from bklab_wot_stats.exporter import StatsExporter, open_folder_native
 from bklab_wot_stats.sanitize import extract_battle_summary, to_unicode, integer_types
@@ -38,6 +39,7 @@ _replay_imported_for = set()
 _disk_cache_scanned_for = set()
 _last_identity = (None, None)
 _in_hangar = False
+_updates = UpdateChecker()
 _pending_battle_results = []
 _rating_baselines = {}
 _rating_retry = set()
@@ -470,6 +472,33 @@ def _notify(msg):
             _log('notify error: {0}'.format(exc))
 
 
+def _check_update():
+    if not _in_hangar or not IN_GAME:
+        return
+    try:
+        _updates.check(_game_version())
+        _show_update()
+    except Exception:
+        _log('update check unavailable')
+
+
+def _show_update():
+    if not _in_hangar or not IN_GAME:
+        return
+    if _updates.worker and _updates.worker.is_alive():
+        BigWorld.callback(0.5, _show_update)
+        return
+    release = _updates.take_notice()
+    if not release:
+        return
+    lines = ['履迹 · 战绩助手有新版本', '当前 v{0} → 最新 v{1}'.format(__version__, release['version']),
+             '退出游戏后安装，以下方式任选一种。']
+    if 'wbp' in release:
+        lines.append('<a href="event:bklab:update_wbp"><b>[偶游盒子下载 WBP]</b></a>')
+    lines.append('<a href="event:bklab:update_mod"><b>[手动下载 WOTMOD]</b></a>')
+    _notify('\n\n'.join(lines))
+
+
 def _notify_ready(acct_dir):
     msg = (
         '履迹 · 战绩助手已就绪（v{0}）\n'
@@ -597,7 +626,11 @@ def _handle_bklab_action(action_name):
     aid, name = _current_identity()
     if not aid:
         aid, name = _last_identity
-    if action_name == 'bklab:open_dir':
+    if action_name in ('bklab:update_mod', 'bklab:update_wbp'):
+        url = (_updates.result or {}).get(action_name.split('_')[-1])
+        if url:
+            _open_url_in_browser(url)
+    elif action_name == 'bklab:open_dir':
         open_current_account_folder()
     elif action_name == 'bklab:open_settings':
         _show_settings_panel()
@@ -965,6 +998,7 @@ def _on_account_show_gui(_ctx):
             BigWorld.callback(5.0, lambda: _on_dossier_ready('callback_5s'))
             BigWorld.callback(10.0, lambda: _on_dossier_ready('callback_10s'))
             BigWorld.callback(4.0, lambda: _flush_pending_battles('hangar_4s'))
+            BigWorld.callback(12.0, _check_update)
         except Exception:
             _on_dossier_ready('onAccountShowGUI')
             _flush_pending_battles('onAccountShowGUI')
@@ -1246,7 +1280,8 @@ def init():
 
 
 def fini():
-    global _dashboard_pending
+    global _dashboard_pending, _in_hangar
+    _in_hangar = False
     _dashboard_pending = None
     if IN_GAME:
         try:
