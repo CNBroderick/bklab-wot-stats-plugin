@@ -1,0 +1,26 @@
+name: 发布履迹插件
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: 验证国服插件及版本
+        run: |
+          set -eu
+          test "$GITHUB_REF_NAME" = "v$(jq -r .version release.json)"
+          docker run --rm -v "$PWD:/work" -w /work python:2.7-slim python -m unittest discover -s tests -p 'test_*.py'
+          file="bklab.wot.stats_${GITHUB_REF_NAME#v}.wotmod"
+          test "$file" = "$(jq -r .fileName release.json)"
+          curl -fsS --retry 3 "https://wot-cdn.ly.run/plugin/releases/$file" -o "$file"
+          echo "$(jq -r .sha256 release.json)  $file" | sha256sum -c -
+          unzip -t "$file"
+          cp release.json latest.json
+      - name: 发布与国服 CDN 一致的安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "履迹 · 战绩助手 $GITHUB_REF_NAME" *.wotmod latest.json

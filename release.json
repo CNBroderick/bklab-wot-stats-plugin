@@ -1,0 +1,9 @@
+{
+  "repoUrl": "https://github.com/CNBroderick/bklab-wot-stats-plugin", 
+  "wotVersion": "2.4.2.2", 
+  "fileName": "bklab.wot.stats_0.0.2.wotmod", 
+  "downloadUrl": "https://wot-cdn.ly.run/plugin/releases/bklab.wot.stats_0.0.2.wotmod", 
+  "version": "0.0.2", 
+  "sha256": "23deb6568fcfde832850395f4696f2baa0eec333d4191d14d9d3a2f98043c67a", 
+  "size": 145304
+}

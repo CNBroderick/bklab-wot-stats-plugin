@@ -1,0 +1,6 @@
+<root>
+  <id>bklab.wot.stats</id>
+  <version>0.0.2</version>
+  <name>履迹 · 战绩助手</name>
+  <description>登录后导出全量战绩、每场战斗后导出单场战绩（JSON/JSONL + AGENTS.md），支持同机多账号隔离与可选云端同步。</description>
+</root>
