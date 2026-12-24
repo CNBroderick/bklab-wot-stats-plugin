@@ -147,6 +147,10 @@ SETTINGS_HTML = """<!doctype html>
       </span>
     </div>
     <div class="kv"><span class="k">最近同步</span><span class="v" id="lastSync">-</span></div>
+    <div class="kv"><span class="k">最近战斗上报</span><span class="v" id="battleTime">暂无记录</span></div>
+    <div class="kv"><span class="k">战斗 ID</span><span class="v" id="battleArena">—</span></div>
+    <div class="kv"><span class="k">上报回执</span><span class="v" id="battleReceipt">—</span></div>
+    <div class="row-desc">服务器接收后每 5 分钟归档一次。归档后在网站点击「刷新云端」。</div>
     <div class="kv" style="align-items:center">
       <span class="k">待补传队列</span>
       <span style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
@@ -270,8 +274,7 @@ function render(s) {
   $("acct").textContent = (s.playerName || "-") + "（" + (s.accountId || "-") + "）";
   $("dir").textContent = s.accountDir || "-";
   currentDir = s.accountDir || "";
-  $("lastSync").textContent = s.lastSyncAt || "从未同步";
-  $("pending").textContent = (s.pendingCount || 0) + " 场";
+  renderSync(s);
   $("tokenState").textContent = s.hasToken ? "已初始化" : "未初始化";
   $("localExport").checked = !!s.localExport;
   $("cloudUpload").checked = !!s.cloudUpload;
@@ -290,6 +293,25 @@ function render(s) {
     b.classList.toggle("active", b.dataset.v === s.visibility);
   });
 }
+
+function renderSync(s) {
+  $("lastSync").textContent = s.lastSyncAt || "从未同步";
+  $("pending").textContent = (s.pendingCount || 0) + " 场";
+  const r = s.lastBattleUpload || {};
+  $("battleTime").textContent = r.at || "暂无记录";
+  $("battleArena").textContent = r.arena || "—";
+  $("battleReceipt").textContent = r.message ? (r.ok ? "成功 · " : "失败 · ") + r.message : "—";
+}
+async function pollSync() {
+  if (document.hidden) return;
+  try {
+    const s = await api("/api/status");
+    if (s.ok && s.accountId === historyAccount) renderSync(s);
+    else if (s.ok) render(s);
+  } catch (_) { /* 游戏退出后设置服务会停止 */ }
+}
+setInterval(pollSync, 10000);
+document.addEventListener("visibilitychange", pollSync);
 
 async function refresh() {
   const d = await api("/api/status");

@@ -298,6 +298,35 @@ class TestPluginCore(unittest.TestCase):
         self.assertNotIn('玩家甲', md)
         self.assertIn('2100', md)
 
+    def test_battle_receipt_and_retry(self):
+        self.cfg.update_account_cfg('1', cloudUpload=True, token='fixture', localExport=False)
+        arena = '9876543210123456789'
+        answers = [(200, dict(ok=True, arenaUniqueID='2')),
+                   (200, dict(ok=True, total=1, stored=0, errors=[{}])),
+                   (200, dict(ok=True, total=1, stored=1, errors=[])),
+                   (200, dict(ok=True, arenaUniqueID=arena, rawStored=True))]
+        def post(*args):
+            status, body = answers.pop(0)
+            return status, json.dumps(body)
+        worker = StatsExporter(self.cfg, http_post=post)
+        def last():
+            return worker.get_sync_status('1')['lastBattleUpload']
+        row = dict(arenaUniqueID=arena, battleTime=1766220100)
+        worker.process_battle('1', 'demo', row)
+        self.assertFalse(last()['ok'])
+        self.assertEqual(worker.flush_pending('1'), 0)
+        self.assertEqual(worker.get_pending_count('1'), 1)
+        self.assertEqual(worker.flush_pending('1'), 1)
+        self.assertTrue(last()['ok'])
+        self.assertIn('补传成功', last()['message'])
+        worker.process_battle('1', 'demo', row, raw={'test': 1})
+        self.assertEqual(last()['arena'], arena)
+        self.assertIn('UTC+08:00', last()['at'])
+        self.assertIn('完整结算已保存', last()['message'])
+        self.assertFalse(worker.get_sync_status('2')['lastBattleUpload'])
+        self.assertEqual(worker.get_pending_count('1'), 0)
+        self.assertEqual(len(worker.battle_notices), 3)
+
     def test_cloud_upload_and_revoked_fallback(self):
         calls = []
 
@@ -322,6 +351,8 @@ class TestPluginCore(unittest.TestCase):
         acct_cfg = self.cfg.get_account_cfg('10001')
         self.assertFalse(acct_cfg.get('cloudUpload'))
         self.assertEqual(acct_cfg.get('token'), '')
+        self.assertFalse(acct_cfg['lastBattleUpload']['ok'])
+        self.assertEqual(exporter.get_pending_count('10001'), 0)
 
 
 if __name__ == '__main__':

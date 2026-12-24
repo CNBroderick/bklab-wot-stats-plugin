@@ -472,6 +472,23 @@ def _notify(msg):
             _log('notify error: {0}'.format(exc))
 
 
+def _show_battle_notice(worker):
+    # 仅在车库主线程调用游戏 UI，切换账号后不显示其他账号的战斗。
+    if worker is not _exporter or worker._stop.is_set():
+        return
+    BigWorld.callback(1.0, lambda: _show_battle_notice(worker))
+    if not _in_hangar or not worker.battle_notices:
+        return
+    active = _current_identity()[0]
+    if not active:
+        return
+    aid, result = worker.battle_notices.popleft()
+    if aid == active:
+        title = '战斗上报成功' if result['ok'] else '战斗上报失败'
+        hint = '\n云端每 5 分钟归档，归档后可刷新网站。' if result['ok'] else ''
+        _notify('履迹 · {0}\n{1}{2}'.format(title, result['message'], hint))
+
+
 def _check_update():
     if not _in_hangar or not IN_GAME:
         return
@@ -1263,6 +1280,7 @@ def init():
     _exporter = StatsExporter(_config, logger=_log)
     _exporter.start()
     if IN_GAME:
+        _show_battle_notice(_exporter)
         g_playerEvents.onDossiersResync += _on_dossier_ready
         g_playerEvents.onAccountShowGUI += _on_account_show_gui
         g_playerEvents.onAvatarBecomePlayer += _on_avatar_become_player

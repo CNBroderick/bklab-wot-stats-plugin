@@ -5,6 +5,7 @@
 """
 from __future__ import unicode_literals
 
+from collections import deque
 import io
 import json
 import os
@@ -94,6 +95,8 @@ class StatsExporter(object):
         self._allow_work.set()
         self._worker = None
         self._seen_arenas = set()
+        self.battle_notices = deque(maxlen=32)
+        self._pending_lock = threading.RLock()
         self._history_state = {}
         self._history_lock = threading.Lock()
         self._last_dossier = {}
@@ -446,11 +449,24 @@ class StatsExporter(object):
             payload = {'summary': summary}
             if raw is not None:
                 payload['raw'] = raw
-            ok = self._upload_signed(accountId, '/v1/battle', payload)
-            if not ok:
-                self._enqueue_pending(accountId, payload)
-            else:
+            receipt = {}
+            with self._pending_lock:
+                ok = self._upload_signed(accountId, '/v1/battle', payload, receipt)
+                if not ok and self.config.get_account_cfg(accountId).get('cloudUpload'):
+                    try:
+                        self._enqueue_pending(accountId, payload)
+                        receipt['message'] += '，已加入待补传队列'
+                    except Exception:
+                        receipt['message'] += '，写入待补传队列失败'
+                self._record_battle(accountId, arena, ok, receipt['message'])
+            if ok:
                 self.flush_pending(accountId)
+
+    def _record_battle(self, account_id, arena, ok, message):
+        result = dict(arena=arena, ok=ok, message=message, at=sync_label(time.time()))
+        self.battle_notices.append((account_id, result))
+        self._log('battle arena={0} {1}'.format(arena, message))
+        self.config.update_account_cfg(account_id, lastBattleUpload=result)
 
     # ---------------------------------------------------------------- 云端上报与重试
 
@@ -475,6 +491,7 @@ class StatsExporter(object):
             'boundToEmail': bool(cfg.get('boundToEmail', False)),
             'boundEmail': to_unicode(cfg.get('boundEmail') or ''),
             'lastSyncAt': sync_label(cfg.get('lastSyncAt')),
+            'lastBattleUpload': cfg.get('lastBattleUpload') or {},
             'pendingCount': self.get_pending_count(account_id),
             'history': self._history_state.get(account_id, {}),
         }
@@ -709,7 +726,9 @@ class StatsExporter(object):
             payload['full'] = full_env
         return self._upload_signed(account_id, '/v1/dossier', payload)
 
-    def _upload_signed(self, account_id, path, payload):
+    def _upload_signed(self, account_id, path, payload, receipt=None):
+        if receipt is not None:
+            receipt['message'] = '云端凭证未初始化'
         cfg = self.config.get_account_cfg(account_id)
         token = cfg.get('token')
         if not token:
@@ -721,17 +740,34 @@ class StatsExporter(object):
         try:
             status, text = self.http_post(url, raw, headers, self.config.data.get('timeoutSeconds', 10))
             if status == 200:
+                if path == '/v1/battle':
+                    response = json.loads(text)
+                    if (response.get('ok') is not True or
+                            to_unicode(response.get('arenaUniqueID')) != to_unicode(payload['summary']['arenaUniqueID'])):
+                        raise ValueError('invalid battle receipt')
+                    if receipt is not None:
+                        receipt['message'] = '服务器已接收（重复战斗）' if response.get('duplicated') else '服务器已接收'
+                        if response.get('rawStored'):
+                            receipt['message'] += '，完整结算已保存'
+                elif path == '/v1/import':
+                    check_import(payload['items'], json.loads(text))
                 self._mark_synced(account_id)
                 return True
+            if receipt is not None:
+                receipt['message'] = '服务器返回 HTTP {0}'.format(status)
             if status == 401 and 'TOKEN_REVOKED' in text:
                 # 玩家在网页端撤回同意并删除了云端数据 -> 本机自动切回仅本地模式
                 self.config.update_account_cfg(account_id, cloudUpload=False, token='')
                 self._log('token revoked for {0}, switched to local-only mode'.format(account_id))
-                return True
-            self._log('upload {0} failed HTTP {1}: {2}'.format(path, status, text[:200]))
+                if receipt is not None:
+                    receipt['message'] = '凭证已撤销，已切换为仅本地模式'
+                return False
+            self._log('upload {0} failed HTTP {1}'.format(path, status))
             return False
         except Exception as exc:
-            self._log('upload {0} error: {1}'.format(path, exc))
+            if receipt is not None:
+                receipt['message'] = '未收到有效的服务器回执'
+            self._log('upload {0} error: {1}'.format(path, type(exc).__name__))
             return False
 
     def _pending_path(self, account_id):
@@ -741,6 +777,12 @@ class StatsExporter(object):
         self._append_jsonl(self._pending_path(account_id), payload)
 
     def flush_pending(self, account_id, max_items=50):
+        with self._pending_lock:
+            if not self.config.get_account_cfg(account_id).get('cloudUpload'):
+                return 0
+            return self._flush_pending_locked(account_id, max_items)
+
+    def _flush_pending_locked(self, account_id, max_items):
         path = self._pending_path(account_id)
         if not os.path.isfile(path):
             return 0
@@ -763,6 +805,9 @@ class StatsExporter(object):
                     os.remove(path)
                 except Exception:
                     pass
+            last = self.config.get_account_cfg(account_id).get('lastBattleUpload') or {}
+            if not last.get('ok') and any(to_unicode(row['summary']['arenaUniqueID']) == last.get('arena') for row in items):
+                self._record_battle(account_id, last['arena'], True, '补传成功，服务器已接收')
             return len(items)
         return 0
 

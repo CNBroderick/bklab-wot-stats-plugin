@@ -61,6 +61,24 @@ class TestDashboard(unittest.TestCase):
         self.worker.stop(3)
         self.callbacks.pop()()
 
+    def test_battle_notice_in_hangar_only(self):
+        plugin._in_hangar = False
+        for aid, ok in [('2', True), ('1', False), ('1', True)]:
+            self.worker.battle_notices.append((aid, dict(ok=ok, message='test')))
+        plugin._show_battle_notice(self.worker)
+        self.assertFalse(self.messages)
+        plugin._in_hangar = True
+        self.callbacks.pop()()
+        self.assertFalse(self.messages)
+        self.callbacks.pop()()
+        self.assertIn('战斗上报失败', self.messages[-1])
+        self.callbacks.pop()()
+        self.assertIn('战斗上报成功', self.messages[-1])
+        self.assertEqual(len(self.messages), 2)
+        self.worker.stop()
+        self.callbacks.pop()()
+        self.assertFalse(self.callbacks)
+
     def test_layout_and_local_links(self):
         plugin._notify_ready('test')
         links = [line for line in self.messages[0].splitlines() if '<a ' in line]
