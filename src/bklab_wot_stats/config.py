@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sys
+import threading
 
 from .sanitize import to_unicode
 
@@ -85,32 +86,69 @@ def atomic_write_text(path, text):
     os.rename(tmp, p)
 
 
-class PluginConfig(object):
-    def __init__(self, config_path):
-        self.config_path = to_unicode(config_path)
-        self.data = {}
-        self.load()
+def user_config_path():
+    # 不放在 mods 下，避免盒子切换纯净模式或更换游戏版本时配置随目录被移走。
+    local = os.environ.get('LOCALAPPDATA')
+    if local and os.path.isabs(local):
+        if isinstance(local, bytes) and os.name == 'nt':
+            local = local.decode('mbcs')
+        base = to_unicode(local)
+    else:
+        base = os.path.join(os.path.expanduser(u'~'), 'AppData', 'Local')
+    return os.path.join(base, 'bklab_wot_stats', 'CN', 'config.json')
 
-    def load(self):
+
+class PluginConfig(object):
+    def __init__(self, config_path, legacy_path=None):
+        self.config_path = to_unicode(config_path)
+        self._lock = threading.RLock()
+        self._legacy_path = legacy_path
+        self._invalid = False
+        self.data = json.loads(json.dumps(DEFAULT_CONFIG))
+        if not legacy_path:
+            self.load()
+
+    def initialize(self):
+        # 在导出线程处理首个任务前完成。只认当前启用的旧配置，不自动恢复备份中的上报授权。
+        with self._lock:
+            if not self._legacy_path:
+                return
+            source = self.config_path
+            if not os.path.exists(source):
+                # Windows 旧版 Python 的替换操作可能在删除和重命名之间中断。
+                source = source + '.tmp' if os.path.isfile(source + '.tmp') else self._legacy_path
+            self.load(source)
+            if self._invalid:
+                raise ValueError('Invalid config.json')
+            if source != self.config_path and os.path.isfile(source):
+                self.save()
+            self._legacy_path = None
+
+    def load(self, source=None):
+        source = source or self.config_path
         data = json.loads(json.dumps(DEFAULT_CONFIG))
-        if os.path.isfile(self.config_path):
+        if os.path.isfile(source):
             try:
-                with io.open(self.config_path, 'r', encoding='utf-8') as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    for k, v in loaded.items():
-                        if k == 'defaults' and isinstance(v, dict):
-                            data['defaults'].update(v)
-                        elif k == 'accounts' and isinstance(v, dict):
-                            data['accounts'] = v
-                        else:
-                            data[k] = v
+                with io.open(source, 'r', encoding='utf-8') as f:
+                    loaded = json.loads(f.read().lstrip(u'\ufeff'))
+                if not isinstance(loaded, dict) or not isinstance(loaded.get('accounts', {}), dict):
+                    raise ValueError('Invalid config.json')
+                for k, v in loaded.items():
+                    if k == 'defaults' and isinstance(v, dict):
+                        data['defaults'].update(v)
+                    else:
+                        data[k] = v
             except Exception:
-                pass
+                self._invalid = True
+                return
+        self._invalid = False
         self.data = data
 
     def save(self):
-        atomic_write_text(self.config_path, json.dumps(self.data, ensure_ascii=False, indent=2))
+        with self._lock:
+            if self._invalid:
+                raise ValueError('Invalid config.json')
+            atomic_write_text(self.config_path, json.dumps(self.data, ensure_ascii=False, indent=2))
 
     def get_export_root(self):
         root = self.data.get('exportRoot') or ''
@@ -131,12 +169,13 @@ class PluginConfig(object):
         return merged
 
     def update_account_cfg(self, account_id, **kwargs):
-        aid = to_unicode(account_id)
-        accts = self.data.setdefault('accounts', {})
-        entry = accts.get(aid)
-        if not isinstance(entry, dict):
-            entry = {}
-            accts[aid] = entry
-        for k, v in kwargs.items():
-            entry[k] = v
-        self.save()
+        with self._lock:
+            self.initialize()
+            aid = to_unicode(account_id)
+            accts = self.data.setdefault('accounts', {})
+            entry = accts.get(aid)
+            if not isinstance(entry, dict):
+                entry = {}
+                accts[aid] = entry
+            entry.update(kwargs)
+            self.save()

@@ -155,6 +155,7 @@ SETTINGS_HTML = """<!doctype html>
       </span>
     </div>
     <div class="kv"><span class="k">云端凭证</span><span class="v" id="tokenState">-</span></div>
+    <div class="row-desc" id="syncResult" role="status"></div>
     <div id="historyBox" hidden>
       <div class="row-desc">检查上报只同步档案和失败队列。历史补传会读取本账号的月度流水。</div>
       <div class="actions">
@@ -325,11 +326,15 @@ $("btnHistory").addEventListener("click", async () => {
 
 $("btnSync").addEventListener("click", async () => {
   $("btnSync").disabled = true;
-  toast("正在检查并上报数据，请稍候...");
+  $("syncResult").textContent = "正在检查并上报数据，请稍候...";
+  toast($("syncResult").textContent);
   try {
     const d = await api("/api/action", { action: "check_sync" });
-    toast(d.message || "完成", d.ok ? "ok" : "err");
+    $("syncResult").textContent = d.message || "完成";
+    toast($("syncResult").textContent, d.ok ? "ok" : "err");
     await refresh();
+  } catch (e) {
+    $("syncResult").textContent = "无法连接本地插件，请从游戏内重新打开设置。";
   } finally {
     $("btnSync").disabled = false;
   }

@@ -29,6 +29,48 @@ class TestPluginCore(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_config_survives_box_switch(self):
+        self.cfg.update_account_cfg('1', token='fixture', cloudUpload=True, visibility='public')
+        self.cfg.update_account_cfg('2', cloudUpload=False, visibility='private')
+        stable = os.path.join(self.tmp, '用户目录', 'config.json')
+        cfg = PluginConfig(stable, self.cfg_path)
+        worker = StatsExporter(cfg)
+        worker.start()
+        worker.stop()
+        self.assertEqual(cfg.get_account_cfg('1')['token'], 'fixture')
+        self.assertFalse(cfg.get_account_cfg('2').get('token'))
+        self.assertEqual(cfg.get_export_root(), self.cfg.get_export_root())
+        cfg.update_account_cfg('1', token='', cloudUpload=False, visibility='private')
+        for i in range(2):
+            reloaded = PluginConfig(stable, self.cfg_path)
+            reloaded.initialize()
+            account = reloaded.get_account_cfg('1')
+            self.assertFalse(account['cloudUpload'])
+            self.assertFalse(account['token'])
+            self.assertEqual(account['visibility'], 'private')
+            if i == 0:
+                os.rename(self.cfg_path, self.cfg_path + '.bak')
+
+    def test_corrupt_config_does_not_restore_legacy(self):
+        self.cfg.update_account_cfg('1', token='fixture', cloudUpload=True)
+        stable = os.path.join(self.tmp, 'invalid.json')
+        with io.open(stable, 'w', encoding='utf8') as f:
+            f.write('{')
+        cfg = PluginConfig(stable, self.cfg_path)
+        self.assertRaises(ValueError, cfg.initialize)
+        self.assertFalse(cfg.get_account_cfg('1')['cloudUpload'])
+        self.assertRaises(ValueError, cfg.save)
+
+    def test_sync_reports_existing_account(self):
+        exporter = StatsExporter(self.cfg, http_post=lambda *args: (409, 'ACCOUNT_ALREADY_BOUND'))
+        exporter.process_dossier('1', 'demo', {'totalBattles': 10})
+        self.cfg.update_account_cfg('1', cloudUpload=True)
+        messages = []
+        self.assertFalse(exporter.manual_sync_check('1', 'demo', lambda ok, msg: messages.append(msg)))
+        self.assertIn('缺少原凭证', messages[0])
+        self.assertNotIn('网络', messages[0])
+        self.assertFalse(self.cfg.get_account_cfg('1').get('token'))
+
     def test_post_battle_files(self):
         sys.path.insert(0, os.path.join(ROOT, 'src', 'gui', 'mods'))
         import mod_bklab_wot_stats as plugin

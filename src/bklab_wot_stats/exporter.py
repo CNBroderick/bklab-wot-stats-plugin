@@ -191,6 +191,11 @@ class StatsExporter(object):
         }))
 
     def _run(self):
+        try:
+            if hasattr(self.config, 'initialize'):
+                self.config.initialize()
+        except Exception as exc:
+            self._log('config initialization failed: {0}'.format(type(exc).__name__))
         while True:
             self._wait_if_paused()
             try:
@@ -576,9 +581,10 @@ class StatsExporter(object):
 
         flushed = 0
         dossier_ok = False
+        issues = []
         if dossier_latest:
             if not cfg.get('token'):
-                dossier_ok = self._ensure_token_and_upload_dossier(accountId, playerName, dossier_latest)
+                dossier_ok = self._ensure_token_and_upload_dossier(accountId, playerName, dossier_latest, full_env=dossier_full, issues=issues)
             else:
                 payload = {'dossier': dossier_latest}
                 if dossier_full:
@@ -593,7 +599,12 @@ class StatsExporter(object):
                 '成功' if dossier_ok else '跳过/失败', flushed, pending_left, ts,
             )
         else:
-            msg = '上报检查失败，请确认网络或后台状态（待传：{0} 场）'.format(pending_left)
+            if not dossier_latest:
+                msg = '未找到可用的本机档案，请开启本地导出并回到车库后重试。'
+            elif issues:
+                msg = issues[0]
+            else:
+                msg = '档案上报失败，请检查网络和云端凭证（待传：{0} 场）'.format(pending_left)
         self._log(msg)
         if onDone:
             try:
@@ -661,7 +672,7 @@ class StatsExporter(object):
         except HTTPError as e:
             return e.code, e.read().decode('utf-8', 'replace')
 
-    def _ensure_token_and_upload_dossier(self, account_id, player_name, envelope, full_env=None):
+    def _ensure_token_and_upload_dossier(self, account_id, player_name, envelope, full_env=None, issues=None):
         cfg = self.config.get_account_cfg(account_id)
         if not cfg.get('token'):
             init_body = json.dumps({
@@ -674,6 +685,12 @@ class StatsExporter(object):
             url = self.config.data.get('ingestUrl', '').rstrip('/') + '/v1/auth/init'
             try:
                 status, text = self.http_post(url, init_body, {'Content-Type': 'application/json'}, self.config.data.get('timeoutSeconds', 10))
+                if status == 409:
+                    msg = '此账号已开通云端同步，但本机缺少原凭证。请退出游戏，检查 mods 下 configs_bak 中该账号的履迹配置。请勿分享配置文件。'
+                    self._log('auth/init HTTP 409: missing local credential')
+                    if issues is not None:
+                        issues.append(msg)
+                    return False
                 if status == 200:
                     data = json.loads(text)
                     token = data.get('token')
@@ -681,10 +698,13 @@ class StatsExporter(object):
                         self.config.update_account_cfg(account_id, token=token)
                         self._mark_synced(account_id)
                         if full_env is not None:
-                            self._upload_signed(account_id, '/v1/dossier', {'dossier': envelope, 'full': full_env})
+                            return self._upload_signed(account_id, '/v1/dossier', {'dossier': envelope, 'full': full_env})
                         return True
+                self._log('auth/init failed HTTP {0}'.format(status))
+                if issues is not None:
+                    issues.append('云端凭证初始化失败（HTTP {0}）。'.format(status))
             except Exception as exc:
-                self._log('auth/init failed: {0}'.format(exc))
+                self._log('auth/init failed: {0}'.format(type(exc).__name__))
             return False
         payload = {'dossier': envelope}
         if full_env is not None:

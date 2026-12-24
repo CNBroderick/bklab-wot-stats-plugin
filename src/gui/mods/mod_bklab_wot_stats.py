@@ -11,7 +11,7 @@ from datetime import datetime
 import webbrowser
 
 from bklab_wot_stats import __version__
-from bklab_wot_stats.config import PluginConfig
+from bklab_wot_stats.config import PluginConfig, user_config_path
 from bklab_wot_stats.exporter import StatsExporter, open_folder_native
 from bklab_wot_stats.sanitize import extract_battle_summary, to_unicode, integer_types
 from bklab_wot_stats.settings_server import LocalSettingsServer
@@ -1225,7 +1225,7 @@ def _unsubscribe_service_channel():
 
 def init():
     global _config, _exporter
-    _config = PluginConfig(_CONFIG_PATH)
+    _config = PluginConfig(user_config_path(), legacy_path=_CONFIG_PATH)
     _exporter = StatsExporter(_config, logger=_log)
     _exporter.start()
     if IN_GAME:
@@ -1242,7 +1242,7 @@ def init():
             items_cache.onSyncCompleted += _on_items_sync_completed
         except Exception as exc:
             _log('subscribe IItemsCache.onSyncCompleted failed: {0}'.format(exc))
-    _log('initialized v{0} (exportRoot={1})'.format(__version__, _config.get_export_root()))
+    _log('initialized v{0}'.format(__version__))
 
 
 def fini():

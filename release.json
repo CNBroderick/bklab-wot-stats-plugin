@@ -1,15 +1,15 @@
 {
-  "downloadUrl": "https://wot-cdn.ly.run/plugin/releases/bklab.wot.stats_0.0.3.wotmod",
-  "repoUrl": "https://github.com/CNBroderick/bklab-wot-stats-plugin",
-  "version": "0.0.3",
-  "size": 145304,
+  "downloadUrl": "https://wot-cdn.ly.run/plugin/releases/bklab.wot.stats_0.0.4.wotmod", 
+  "repoUrl": "https://github.com/CNBroderick/bklab-wot-stats-plugin", 
+  "version": "0.0.4", 
+  "size": 147904, 
   "wbp": {
-    "size": 84872,
-    "downloadUrl": "https://wot-cdn.ly.run/plugin/releases/bklab.wot.stats_0.0.3_2.4.2.2.wbp",
-    "sha256": "b8fb5472548b5cad78f7643774e46b9ba9da71215c6060b8622eb5d90d2f20a0",
-    "fileName": "bklab.wot.stats_0.0.3_2.4.2.2.wbp"
-  },
-  "sha256": "dbc4e9b9b3e0c2cb23f04136d355923e8558bd5c554ae72d7e0d627f0c7284d0",
-  "wotVersion": "2.4.2.2",
-  "fileName": "bklab.wot.stats_0.0.3.wotmod"
+    "size": 85941, 
+    "downloadUrl": "https://wot-cdn.ly.run/plugin/releases/bklab.wot.stats_0.0.4_2.4.2.2.wbp", 
+    "sha256": "40d4982789fd60e4ad563ab1ec59bed9295b5117fa98cd672790e91f1a151200", 
+    "fileName": "bklab.wot.stats_0.0.4_2.4.2.2.wbp"
+  }, 
+  "sha256": "a38d1a8385b323730858dbe8ebcf947ebc0a8aa1b21b9e871e821c3f6380815c", 
+  "wotVersion": "2.4.2.2", 
+  "fileName": "bklab.wot.stats_0.0.4.wotmod"
 }
