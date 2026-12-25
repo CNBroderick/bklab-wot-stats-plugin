@@ -37,12 +37,14 @@ def parse_wotreplay_results(path):
                 break
             blocks.append(data)
 
-    if len(blocks) < 2:
+    if not blocks:
         return None, None
     try:
         meta = json.loads(blocks[0].decode('utf-8', 'replace'))
     except Exception:
         meta = None
+    if len(blocks) < 2:
+        return meta, None
     try:
         second = json.loads(blocks[1].decode('utf-8', 'replace'))
         # 录像第二个 JSON 通常是 [results_dict, vehicles_dict, frags_dict]

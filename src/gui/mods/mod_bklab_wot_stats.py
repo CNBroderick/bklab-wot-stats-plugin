@@ -11,6 +11,7 @@ from datetime import datetime
 import webbrowser
 
 from bklab_wot_stats import __version__
+from bklab_wot_stats.settlements import arena_key
 from bklab_wot_stats.updates import UpdateChecker
 from bklab_wot_stats.config import PluginConfig, user_config_path
 from bklab_wot_stats.exporter import StatsExporter, open_folder_native
@@ -36,7 +37,8 @@ _dashboard_pending = None
 _dossier_exported_for = set()
 _wtr_waiting = set()
 _replay_imported_for = set()
-_disk_cache_scanned_for = set()
+_battle_generation = 0
+_hangar_since = 0
 _last_identity = (None, None)
 _in_hangar = False
 _updates = UpdateChecker()
@@ -477,6 +479,11 @@ def _show_battle_notice(worker):
     if worker is not _exporter or worker._stop.is_set():
         return
     BigWorld.callback(1.0, lambda: _show_battle_notice(worker))
+    if _in_hangar and time.time() - _hangar_since >= 5:
+        try:
+            _poll_results(worker)
+        except Exception as exc:
+            _log('settlement poll error: {0}'.format(type(exc).__name__))
     if not _in_hangar or not worker.battle_notices:
         return
     active = _current_identity()[0]
@@ -727,56 +734,38 @@ def _uninstall_notification_action_hook():
     _dialog_cls = None
 
 
-def _scan_disk_battle_results_cache(aid):
-    """
-    扫描 %APPDATA%\\Wargaming.net\\WorldOfTanks\\battle_results\\**\\<arenaUniqueID>.dat，
-    通过游戏自身的 battleResultsCache.get() 解码补漏（标记 source='battle_results_disk'）。
-    """
-    if not IN_GAME or not aid or aid in _disk_cache_scanned_for:
+def _poll_results(worker):
+    tracker = worker.settlements
+    aid, _ = _current_identity()
+    if not _in_hangar or not aid or not tracker.pending(aid):
         return
-    _disk_cache_scanned_for.add(aid)
-    try:
-        appdata = os.environ.get('APPDATA', '')
-        if not appdata:
+    cfg = _config.get_account_cfg(aid)
+    if not (cfg.get('localExport', True) or cfg.get('cloudUpload')):
+        return
+    cache = getattr(BigWorld.player(), 'battleResultsCache', None)
+    if cache is None:
+        return
+    skip = set(to_unicode(r.get('arenaUniqueID')) for r, _, a, _ in _pending_battle_results if a == aid)
+    skip.update(k for k in tracker.pending(aid) if (aid, k) in worker._seen_arenas)
+    request = tracker.next_request(aid, skip, time.time())
+    if not request:
+        return
+    arena = request[1]
+
+    def received(code, results=None, *args, **kwargs):
+        tracker.release(request)
+        if worker is not _exporter or not _in_hangar or _current_identity()[0] != aid:
             return
-        br_root = os.path.join(to_unicode(appdata), 'Wargaming.net', 'WorldOfTanks', 'battle_results')
-        if not os.path.isdir(br_root):
-            return
-        existing = _exporter._existing_arenas(aid)
-        found = []
-        for dirpath, _dirnames, filenames in os.walk(br_root):
-            for fname in filenames:
-                if not fname.endswith('.dat'):
-                    continue
-                stem = fname[:-4]
-                if not stem.isdigit():
-                    continue
-                if stem not in existing and (aid, stem) not in _exporter._seen_arenas:
-                    found.append(stem)
-        if not found:
-            _log('disk battle_results check: no missing battles for {0}'.format(aid))
-            return
-        player = BigWorld.player()
-        cache = getattr(player, 'battleResultsCache', None)
-        if cache is None:
-            return
-        _log('disk battle_results check: found {0} missing candidate(s) for {1}'.format(len(found), aid))
-        for arena_str in found:
-            def _make_cb(a_str):
-                def _cb(_code, results=None, *_a, **_kw):
-                    if results and isinstance(results, dict):
-                        avatar_info = (results.get('personal') or {}).get('avatar') or {}
-                        dbid = avatar_info.get('accountDBID')
-                        if dbid is not None and to_unicode(dbid) != aid:
-                            return
-                        _handle_raw_battle_results(results, source='battle_results_disk')
-                return _cb
-            try:
-                cache.get(int(arena_str), _make_cb(arena_str))
-            except Exception as exc:
-                _log('disk battle_results fetch {0} error: {1}'.format(arena_str, exc))
-    except Exception as exc:
-        _log('disk battle_results scan error: {0}'.format(exc))
+        if isinstance(results, dict) and arena_key(results.get('arenaUniqueID')) == arena:
+            _handle_raw_battle_results(results, source='service_fetch')
+        else:
+            _log('settlement pending arena={0} code={1}'.format(arena, code))
+
+    # 避免自己的 get 钩子先于账号与 ID 校验消费回调。
+    if _orig_cache_get is not None and _cache_cls is cache.__class__:
+        _orig_cache_get(cache, int(arena), received)
+    else:
+        cache.get(int(arena), received)
 
 
 def _retry_dossier_wtr(aid):
@@ -816,6 +805,8 @@ def _on_dossier_ready(reason='event'):
     full_dossier = _extract_dossier_full()
     if 'wtr' in summary and isinstance(full_dossier, dict):
         full_dossier['wtr'] = summary['wtr']
+    if hasattr(_exporter, 'settlements'):
+        _exporter.settlements.track(aid)
     _dossier_exported_for.add(aid)
     _rating_baselines[aid] = summary
     acct_dir = _config.get_account_dir(aid)
@@ -823,27 +814,10 @@ def _on_dossier_ready(reason='event'):
     _log('exporting dossier ({0}) for {1} ({2}, battles={3}) -> {4}'.format(reason, aid, name, summary['totalBattles'], acct_dir))
     _exporter.enqueue_dossier(aid, name, summary, game_version=gv, full_payload=full_dossier)
     _notify_ready(acct_dir)
-    if IN_GAME:
-        try:
-            BigWorld.callback(8.0, lambda: _scan_disk_battle_results_cache(aid))
-        except Exception:
-            _scan_disk_battle_results_cache(aid)
     if aid not in _replay_imported_for:
         _replay_imported_for.add(aid)
-        replays_dir = os.path.join(os.getcwd(), 'replays')
-        if os.path.isdir(replays_dir):
-            def _schedule_replay_import():
-                _exporter.enqueue_replay_import(
-                    aid, name, replays_dir, game_version=gv,
-                    on_done=lambda n: n > 0 and _notify('已从历史录像导入 {0} 场战绩（source=replay）'.format(n)),
-                )
-            if IN_GAME:
-                try:
-                    BigWorld.callback(15.0, _schedule_replay_import)
-                except Exception:
-                    _schedule_replay_import()
-            else:
-                _schedule_replay_import()
+        _exporter.enqueue_cache_scan(aid, name)
+        _exporter.enqueue_replay_import(aid, name, os.path.join(os.getcwd(), 'replays'), game_version=gv)
 
 
 def _current_credits_balance():
@@ -991,18 +965,47 @@ def _install_live_battle_cache_hook():
         _log('hook live battleResultsCache error: {0}'.format(exc))
 
 
+def _register_avatar(generation, attempt=0):
+    if generation != _battle_generation or _in_hangar or not _exporter:
+        return
+    try:
+        import BattleReplay
+        playing = getattr(getattr(BattleReplay, 'g_replayCtrl', None), 'isPlaying', False)
+        if (playing() if callable(playing) else playing):
+            return
+    except ImportError:
+        pass
+    player = BigWorld.player()
+    arena = arena_key(getattr(player, 'arenaUniqueID', None) or
+                      getattr(getattr(player, 'arena', None), 'arenaUniqueID', None))
+    aid = to_unicode(getattr(player, 'databaseID', None) or _last_identity[0] or '')
+    if arena and aid:
+        _exporter.settlements.track(aid, arena)
+        _log('tracking battle arena={0}'.format(arena))
+    elif attempt < 6:
+        BigWorld.callback(1.0, lambda: _register_avatar(generation, attempt + 1))
+    else:
+        _log('battle identity not available')
+
+
 def _on_avatar_become_player():
-    """进入战斗：暂停后台导出/上报/录像导入任务。"""
-    global _in_hangar
+    global _in_hangar, _battle_generation
     _in_hangar = False
+    _battle_generation += 1
     if _exporter is not None:
         _exporter.pause()
         _log('entered battle: background worker paused')
+        if IN_GAME:
+            _register_avatar(_battle_generation)
 
 
 def _on_account_show_gui(_ctx):
-    global _in_hangar
+    global _in_hangar, _hangar_since
     _in_hangar = True
+    _hangar_since = time.time()
+    aid, _ = _current_identity()
+    if aid and _exporter:
+        _exporter.settlements.track(aid)
     if _exporter is not None and _exporter.is_paused():
         _exporter.resume()
         _log('returned to hangar: background worker resumed')
@@ -1036,7 +1039,10 @@ def _handle_raw_battle_results(results, source='unknown'):
     if not isinstance(results, dict):
         return
     arena_id = results.get('arenaUniqueID')
-    if not arena_id:
+    common = results.get('common') or {}
+    if not arena_key(arena_id) or not isinstance(common, dict):
+        return
+    if not (results.get('battleTime') or common.get('arenaCreateTime')) or not results.get('personal'):
         return
     aid, name = _current_identity()
     # 战斗结束切回大厅的几秒内 BigWorld.player() 仍是 Avatar（无 databaseID），回退到缓存或结算字典自身字段
@@ -1059,6 +1065,8 @@ def _handle_raw_battle_results(results, source='unknown'):
     avatar = personal.get('avatar') if isinstance(personal, dict) else None
     owner = avatar.get('accountDBID') if isinstance(avatar, dict) else None
     if owner and to_unicode(owner) != aid:
+        return
+    if not _exporter or _exporter.settlements.completed(aid, to_unicode(arena_id)):
         return
     # 先轻量缓存，不阻塞战斗结算切回大厅的加载帧；由车库延迟回调统一交给后台线程处理
     _pending_battle_results.append((results, source, aid, name))
@@ -1124,16 +1132,13 @@ def _uninstall_battle_results_cache_hook():
 
 
 def _on_service_result_posted(arenaUniqueID, isNormalCompletion=False, *args, **kwargs):
-    _log('event: IBattleResultsService.onResultPosted arena={0}'.format(arenaUniqueID))
-    try:
-        player = BigWorld.player()
-        if player is not None and hasattr(player, 'battleResultsCache'):
-            def _cb(code, results=None, *_a, **_kw):
-                if results and isinstance(results, dict):
-                    _handle_raw_battle_results(results, source='onResultPosted')
-            player.battleResultsCache.get(arenaUniqueID, _cb)
-    except Exception as exc:
-        _log('onResultPosted fetch error: {0}'.format(exc))
+    _track_notification(arenaUniqueID)
+
+
+def _track_notification(arena):
+    aid = _current_identity()[0] or _last_identity[0]
+    if aid and _exporter and arena_key(arena) and (aid, to_unicode(arena)) not in _exporter._seen_arenas:
+        _exporter.settlements.track(aid, arena)
 
 
 def _on_result_received_service():
@@ -1218,41 +1223,7 @@ def _on_service_channel_message(_clientID, message):
         data = getattr(message, 'data', None)
         if not isinstance(data, dict):
             return
-        arena_id = data.get('arenaUniqueID')
-        if not arena_id:
-            return
-        aid, _name = _current_identity()
-        if not aid:
-            aid, _name = _last_identity
-        if not aid:
-            return
-        arena_str = to_unicode(arena_id)
-        if (aid, arena_str) in _exporter._seen_arenas:
-            return
-
-        def _auto_fetch():
-            try:
-                player = BigWorld.player()
-                cache = getattr(player, 'battleResultsCache', None)
-                if cache is None:
-                    return
-                _log('auto-fetching early-exit battle arena={0} from notification'.format(arena_str))
-
-                def _cb(_code, results=None, *_a, **_kw):
-                    if results and isinstance(results, dict):
-                        _handle_raw_battle_results(results, source='service_fetch')
-
-                cache.get(int(arena_id), _cb)
-            except Exception as exc:
-                _log('auto-fetch notification battle error: {0}'.format(exc))
-
-        if IN_GAME:
-            try:
-                BigWorld.callback(2.0, _auto_fetch)
-            except Exception:
-                _auto_fetch()
-        else:
-            _auto_fetch()
+        _track_notification(data.get('arenaUniqueID'))
     except Exception as exc:
         _log('service channel handler error: {0}'.format(exc))
 

@@ -21,6 +21,7 @@ from .config import atomic_write_text, ensure_dir
 from .history import history_batches, import_body, check_import
 from .markdown_gen import render_agents_md
 from .replay_parser import parse_wotreplay_results
+from .settlements import Settlements, arena_key
 from .sanitize import extract_battle_summary, sanitize_value, to_unicode
 from .settings_server import LocalSettingsServer
 from .signer import sign_plugin_headers
@@ -95,6 +96,8 @@ class StatsExporter(object):
         self._allow_work.set()
         self._worker = None
         self._seen_arenas = set()
+        self.settlements = Settlements(config, self._log)
+        self.replay_audits = {}
         self.battle_notices = deque(maxlen=32)
         self._pending_lock = threading.RLock()
         self._history_state = {}
@@ -109,6 +112,7 @@ class StatsExporter(object):
 
     def start(self):
         if self._worker is None or not self._worker.is_alive():
+            self.settlements.start()
             self._worker = threading.Thread(target=self._run)
             self._worker.daemon = True
             self._worker.start()
@@ -134,6 +138,7 @@ class StatsExporter(object):
         self._queue.put(None)
         if self._worker and self._worker.is_alive():
             self._worker.join(timeout)
+        self.settlements.stop(timeout)
 
     def enqueue_dossier(self, account_id, player_name, payload, game_version='', full_payload=None,
                         local_refresh=False, captured_at=None):
@@ -150,7 +155,7 @@ class StatsExporter(object):
     def enqueue_battle(self, account_id, player_name, summary, raw=None, game_version=''):
         aid = to_unicode(account_id)
         arena = to_unicode(summary.get('arenaUniqueID', ''))
-        if not arena or (aid, arena) in self._seen_arenas:
+        if not arena or (aid, arena) in self._seen_arenas or self.settlements.completed(aid, arena):
             return False
         self._seen_arenas.add((aid, arena))
         self._queue.put(('battle', {
@@ -218,12 +223,24 @@ class StatsExporter(object):
                         data['result'].put(url)
                 elif kind == 'dossier':
                     self.process_dossier(**data)
+                elif kind == 'disk':
+                    self._scan_cache(**data)
                 elif kind == 'battle':
-                    self.process_battle(**data)
+                    aid = data['accountId']
+                    arena = to_unicode(data['summary']['arenaUniqueID'])
+                    try:
+                        self.process_battle(**data)
+                    except Exception:
+                        self._seen_arenas.discard((aid, arena))
+                        raise
+                    self.settlements.finish(aid, arena)
                 elif kind == 'regen_md':
                     self.regenerate_agents_md(**data)
                 elif kind == 'import_replays':
-                    self.import_replays(**data)
+                    # 每批让出导出队列，避免大量历史录像阻塞实时战绩。
+                    audit = data.get('audit') or self._replay_batches(**data)
+                    if not self._stop.is_set() and next(audit, False):
+                        self._queue.put(('import_replays', {'audit': audit}))
                 elif kind == 'manual_sync':
                     self.manual_sync_check(**data)
                 elif kind == 'sync_privacy':
@@ -268,7 +285,45 @@ class StatsExporter(object):
                 continue
         return out
 
-    def _existing_arenas(self, account_id):
+    def enqueue_cache_scan(self, aid, name):
+        self._queue.put(('disk', dict(aid=aid, name=name)))
+
+    def _scan_cache(self, aid, name):
+        import base64
+        appdata = os.environ.get('APPDATA')
+        if not appdata or not name:
+            return
+        root = os.path.join(to_unicode(appdata), 'Wargaming.net', 'WorldOfTanks', 'battle_results')
+        existing = self._existing_arenas(aid)
+        # 若客户端在写完完整结算后退出，可从本账号的本机副本续传。
+        for arena in self.settlements.pending(aid):
+            if not arena_key(arena) or arena not in existing:
+                continue
+            try:
+                path = os.path.join(self.config.get_account_dir(aid), 'raw', arena + '.json')
+                with io.open(path, encoding='utf-8') as f:
+                    raw = json.load(f)
+                owner = (raw.get('personal') or {}).get('avatar', {}).get('accountDBID')
+                if to_unicode(owner) != aid or arena_key(raw.get('arenaUniqueID')) != arena:
+                    continue
+                summary = extract_battle_summary(raw, aid, source='battle_results_disk')
+                if summary and summary.get('battleTime'):
+                    self.enqueue_battle(aid, name, summary, raw)
+            except (IOError, ValueError, AttributeError):
+                continue
+        for folder, _, files in os.walk(root):
+            for filename in files:
+                if not filename.endswith('.dat'):
+                    continue
+                arena = arena_key(filename[:-4])
+                if not arena or arena in existing or (aid, arena) in self._seen_arenas:
+                    continue
+                day = (int(arena) & 0xffffffff) // 86400
+                key = base64.b32encode(('{0};{1}'.format(name, day)).encode('utf-8')).decode('ascii')
+                if os.path.basename(folder).rstrip('=') == key.rstrip('='):
+                    self.settlements.track(aid, arena)
+
+    def _existing_arenas(self, account_id, times=None):
         existing = set()
         acct_dir = self.config.get_account_dir(account_id)
         if not os.path.isdir(acct_dir):
@@ -295,6 +350,8 @@ class StatsExporter(object):
                         if not ln:
                             continue
                         rec = json.loads(ln)
+                        if times is not None and rec.get('battleTime'):
+                            times.add(int(rec['battleTime']))
                         aid = rec.get('arenaUniqueID')
                         if aid is not None:
                             existing.add(to_unicode(aid))
@@ -303,29 +360,51 @@ class StatsExporter(object):
         return existing
 
     def import_replays(self, accountId, playerName, replaysDir, gameVersion='', onDone=None):
-        """后台扫描 replays/ 目录导入历史录像战绩（自动按 arenaUniqueID 去重，标记 source='replay'）。"""
+        for _ in self._replay_batches(accountId, playerName, replaysDir, gameVersion, onDone):
+            pass
+        return self.replay_audits.get(accountId, {}).get('imported', 0)
+
+    def _replay_batches(self, accountId, playerName, replaysDir, gameVersion='', onDone=None):
         if not os.path.isdir(replaysDir):
-            return 0
-        existing = self._existing_arenas(accountId)
-        acct_dir = ensure_dir(self.config.get_account_dir(accountId))
+            return
+        times, incomplete = set(), {}
+        existing = self._existing_arenas(accountId, times)
+        self.replay_audits[accountId] = {'running': True}
+        local = self.config.get_account_cfg(accountId).get('localExport', True)
+        acct_dir = self.config.get_account_dir(accountId)
         imported = 0
         files = sorted([f for f in os.listdir(replaysDir) if f.endswith('.wotreplay') and f != 'temp.wotreplay'])
-        for fname in files:
+        for index, fname in enumerate(reversed(files)):
+            if index and index % 32 == 0:
+                yield True
             self._wait_if_paused()
             if self._stop.is_set():
                 break
             full_path = os.path.join(replaysDir, fname)
             try:
-                _meta, results = parse_wotreplay_results(full_path)
-                if not results:
+                meta, results = parse_wotreplay_results(full_path)
+                owner = to_unicode((meta or {}).get('playerID') or '')
+                if owner and owner != accountId:
                     continue
-                arena_id = to_unicode(results.get('arenaUniqueID', ''))
-                if not arena_id or arena_id in existing or (to_unicode(accountId), arena_id) in self._seen_arenas:
+                if not results:
+                    if owner == accountId and meta.get('dateTime'):
+                        # 录像时间为国服本地时间，只用于对账，绝不生成伪造的战绩。
+                        date, clock = meta['dateTime'].split()
+                        day, month, year = map(int, date.split('.'))
+                        dt = datetime(year, month, day, *map(int, clock.split(':')))
+                        stamp = int((dt - datetime(1970, 1, 1, 8)).total_seconds())
+                        if stamp >= time.time() - 30 * 86400:
+                            incomplete[stamp] = to_unicode(meta.get('mapDisplayName') or '')
+                    continue
+                arena_id = arena_key(results.get('arenaUniqueID'))
+                if not arena_id or (accountId, arena_id) in self._seen_arenas:
+                    continue
+                if arena_id in existing and arena_id not in self.settlements.pending(accountId):
                     continue
                 # 校验录像是否属于当前账号，防止同机多账号串号
                 avatar_info = (results.get('personal') or {}).get('avatar') or {}
                 dbid = avatar_info.get('accountDBID')
-                if dbid is not None and to_unicode(dbid) != to_unicode(accountId):
+                if to_unicode(dbid or owner) != accountId:
                     continue
                 summary = extract_battle_summary(
                     results, accountId,
@@ -334,6 +413,14 @@ class StatsExporter(object):
                     source='replay',
                 )
                 if not summary:
+                    continue
+                if arena_id in self.settlements.pending(accountId):
+                    # 已登记的实战走正常导出、上报及失败重试流程。历史录像仍仅本地导入。
+                    if self.enqueue_battle(accountId, playerName, summary, results, gameVersion):
+                        existing.add(arena_id)
+                        imported += 1
+                    continue
+                if not local:
                     continue
                 month = _month_from_battle_time(summary.get('battleTime'))
                 self._append_jsonl(os.path.join(acct_dir, 'battles', '{0}.jsonl'.format(month)), summary)
@@ -347,6 +434,17 @@ class StatsExporter(object):
             except Exception as exc:
                 self._log('replay import skip {0}: {1}'.format(fname, exc))
 
+        # 扫描过程中实时结算也可能已经落盘。
+        self._existing_arenas(accountId, times)
+        recorded = sorted(times, reverse=True)
+        pos = 0
+        gaps = []
+        for stamp in sorted(incomplete, reverse=True):
+            while pos < len(recorded) and recorded[pos] > stamp + 90:
+                pos += 1
+            if pos >= len(recorded) or recorded[pos] < stamp - 90:
+                gaps.append(cn_time(stamp).strftime('%m-%d %H:%M') + ' ' + incomplete[stamp])
+        self.replay_audits[accountId] = dict(imported=imported, gaps=gaps)
         if imported > 0:
             self._recent_battles.pop(accountId, None)
             self.regenerate_agents_md(accountId, playerName)
@@ -356,7 +454,7 @@ class StatsExporter(object):
                 onDone(imported)
             except Exception:
                 pass
-        return imported
+        return
 
     def regenerate_agents_md(self, account_id, player_name):
         cfg = self.config.get_account_cfg(account_id)
@@ -439,7 +537,21 @@ class StatsExporter(object):
 
         if cfg.get('localExport', True):
             acct_dir = ensure_dir(self.config.get_account_dir(accountId))
-            self._append_jsonl(os.path.join(acct_dir, 'battles', '{0}.jsonl'.format(month)), summary)
+            monthly = os.path.join(acct_dir, 'battles', '{0}.jsonl'.format(month))
+            # 重启或断电可能发生在写流水和收到服务器回执之间。
+            recorded = False
+            if os.path.isfile(monthly):
+                with io.open(monthly, encoding='utf-8') as rows:
+                    for line in rows:
+                        if arena in line:
+                            try:
+                                if to_unicode(json.loads(line).get('arenaUniqueID')) == arena:
+                                    recorded = True
+                                    break
+                            except ValueError:
+                                continue
+            if not recorded:
+                self._append_jsonl(monthly, summary)
             if raw is not None:
                 raw_path = os.path.join(acct_dir, 'raw', '{0}.json'.format(arena))
                 atomic_write_text(raw_path, json.dumps(raw, ensure_ascii=False, indent=2))
@@ -458,6 +570,8 @@ class StatsExporter(object):
                         receipt['message'] += '，已加入待补传队列'
                     except Exception:
                         receipt['message'] += '，写入待补传队列失败'
+                        self._record_battle(accountId, arena, False, receipt['message'])
+                        raise
                 self._record_battle(accountId, arena, ok, receipt['message'])
             if ok:
                 self.flush_pending(accountId)
@@ -493,6 +607,9 @@ class StatsExporter(object):
             'lastSyncAt': sync_label(cfg.get('lastSyncAt')),
             'lastBattleUpload': cfg.get('lastBattleUpload') or {},
             'pendingCount': self.get_pending_count(account_id),
+            'pendingResults': sorted(self.settlements.pending(account_id)),
+            'resultQueueError': account_id in self.settlements.errors,
+            'replayAudit': self.replay_audits.get(account_id),
             'history': self._history_state.get(account_id, {}),
         }
 

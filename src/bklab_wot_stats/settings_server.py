@@ -152,7 +152,17 @@ SETTINGS_HTML = """<!doctype html>
     <div class="kv"><span class="k">上报回执</span><span class="v" id="battleReceipt">—</span></div>
     <div class="row-desc">服务器接收后每 5 分钟归档一次。归档后在网站点击「刷新云端」。</div>
     <div class="kv" style="align-items:center">
-      <span class="k">待补传队列</span>
+      <span class="k">待获取结算</span>
+      <span class="v" id="unsettled">—</span>
+    </div>
+    <div class="row-desc" id="unsettledHint"></div>
+    <div class="kv"><span class="k">录像对账</span><span class="v" id="auditState">—</span></div>
+    <details id="auditDetails" hidden>
+      <summary>查看近 30 天未匹配的录像（UTC+08:00）</summary>
+      <div class="row-desc" id="auditGaps" style="white-space:pre-line;max-height:180px;overflow:auto"></div>
+    </details>
+    <div class="kv" style="align-items:center">
+      <span class="k">待上传</span>
       <span style="display:flex;align-items:center;gap:8px;justify-content:flex-end">
         <span class="v" id="pending">-</span>
         <button class="btn primary" id="btnSync" style="padding:4px 10px;font-size:12px;flex-shrink:0">立即检查上报</button>
@@ -297,6 +307,16 @@ function render(s) {
 function renderSync(s) {
   $("lastSync").textContent = s.lastSyncAt || "从未同步";
   $("pending").textContent = (s.pendingCount || 0) + " 场";
+  const ids = s.pendingResults || [];
+  $("unsettled").textContent = ids.length + " 场";
+  $("unsettledHint").textContent = s.resultQueueError ? "待结算队列读写异常，请检查本机目录。" :
+    (ids.length ? "回到车库后自动重试 · 战斗 ID " + ids.slice(0, 4).join("、") + (ids.length > 4 ? " 等" : "") : "");
+  const audit = s.replayAudit;
+  const gaps = (audit && audit.gaps) || [];
+  $("auditState").textContent = !audit ? "等待检查" : audit.running ? "正在核对…" :
+    "本次补录 " + audit.imported + " 场 · 近 30 天疑似缺失 " + gaps.length + " 场";
+  $("auditDetails").hidden = !gaps.length;
+  $("auditGaps").textContent = "录像缺少结算，按开战时间估算，可能与待获取结算重合。\\n" + gaps.join("\\n");
   const r = s.lastBattleUpload || {};
   $("battleTime").textContent = r.at || "暂无记录";
   $("battleArena").textContent = r.arena || "—";
