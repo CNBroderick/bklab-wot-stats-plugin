@@ -57,7 +57,7 @@ class TestDashboard(unittest.TestCase):
         plugin._handle_bklab_action('bklab:open_web')
 
     def finish(self):
-        self.worker.start()
+        self.worker._login_worker.join(3)
         self.worker.stop(3)
         self.callbacks.pop()()
 
@@ -82,13 +82,16 @@ class TestDashboard(unittest.TestCase):
     def test_layout_and_local_links(self):
         plugin._notify_ready('test')
         links = [line for line in self.messages[0].splitlines() if '<a ' in line]
-        self.assertEqual([line.count('<a ') for line in links], [1, 1, 1, 1, 1])
+        self.assertEqual([line.count('<a ') for line in links], [1] * 6)
+        self.assertEqual(links[-1], '<a href="event:bklab:feedback"><b>[意见反馈]</b></a>')
         self.assertIn('履迹 · 战绩助手', self.messages[0])
         self.assertIn('\n\n'.join(links), self.messages[0])
         self.cloud = False
         self.click()
         plugin._handle_bklab_action('bklab:offline')
-        self.assertEqual(self.urls, ['https://wot.ly.run', 'https://wot.ly.run/offline.html'])
+        plugin._handle_bklab_action('bklab:feedback')
+        self.assertEqual(self.urls, ['https://wot.ly.run', 'https://wot.ly.run/offline.html',
+                                     'https://wot.ly.run/feedback'])
         self.assertFalse(self.callbacks)
 
     def test_game_browser_and_repeat_click(self):
@@ -99,6 +102,40 @@ class TestDashboard(unittest.TestCase):
         self.finish()
         self.assertEqual(self.requests, [('1', False)])
         self.assertEqual(self.urls, [self.ticket])
+        self.assertFalse(self.messages)
+
+    def test_ticket_during_busy_export(self):
+        busy, release = threading.Event(), threading.Event()
+
+        def block(**kwargs):
+            busy.set()
+            release.wait(5)
+
+        self.worker.process_dossier = block
+        self.worker._queue.put(('dossier', {}))
+        self.worker.start()
+        try:
+            self.assertTrue(busy.wait(2))
+            self.click()
+            self.worker._login_worker.join(2)
+            self.callbacks.pop()()
+            self.assertEqual(self.urls, [self.ticket])
+            self.assertFalse(release.is_set())
+        finally:
+            release.set()
+            self.worker.stop(3)
+
+    def test_disabling_upload_discards_ticket(self):
+        self.click()
+        self.cloud = False
+        self.finish()
+        self.assertEqual(self.urls, ['https://wot.ly.run'])
+
+    def test_departure_discards_ticket(self):
+        self.click()
+        plugin._in_hangar = False
+        self.finish()
+        self.assertFalse(self.urls)
 
     def test_copy_login(self):
         copied = []
@@ -164,6 +201,8 @@ class TestDashboard(unittest.TestCase):
         client = client_version('v.2.4.2.2 #1019')
         manifest = {'version': '0.0.10', 'wotVersion': client,
                     'downloadUrl': 'https://wot-cdn.ly.run/plugin/releases/bklab.wot.stats_0.0.10.wotmod'}
+        self.assertIsNone(available(manifest, client, '0.0.11-rc2'))
+        self.assertEqual(available(manifest, client, '0.0.10-rc2')['version'], '0.0.10')
         self.assertEqual(available(manifest, client, '0.0.9')['version'], '0.0.10')
         self.assertIsNone(available(manifest, '2.4.2.1', '0.0.9'))
         self.assertIsNone(available(manifest, client, '0.0.10'))

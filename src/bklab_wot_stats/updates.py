@@ -42,7 +42,11 @@ def available(manifest, client, current=__version__):
     version = manifest.get('version')
     if not client or manifest.get('wotVersion') != client or not version or not _VERSION.match(version):
         return None
-    if tuple(map(int, version.split('.'))) <= tuple(map(int, current.split('.'))):
+    # 稳定版清单仍只接受三段数字，同号正式版高于 RC。
+    core, _, rc = current.partition('-rc')
+    if not _VERSION.match(core) or (current != core and not re.match(r'^[1-9][0-9]*\Z', rc)):
+        return None
+    if tuple(map(int, version.split('.'))) + (True,) <= tuple(map(int, core.split('.'))) + (not rc,):
         return None
     # 只允许固定发布域名、文件名与版本匹配的下载地址。
     base = CDN + 'releases/bklab.wot.stats_' + version

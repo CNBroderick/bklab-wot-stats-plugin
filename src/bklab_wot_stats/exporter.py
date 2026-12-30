@@ -88,6 +88,7 @@ def _month_from_battle_time(battle_time):
 class StatsExporter(object):
     def __init__(self, config, logger=None, http_post=None):
         self.config = config
+        self.sessions = None
         self.logger = logger
         self.http_post = http_post or self._default_http_post
         self._queue = queue_mod.Queue()
@@ -95,6 +96,9 @@ class StatsExporter(object):
         self._allow_work = threading.Event()
         self._allow_work.set()
         self._worker = None
+        self._login_worker = None
+        self.map_owner = None
+        self._map_checks = set()
         self._seen_arenas = set()
         self.settlements = Settlements(config, self._log)
         self.replay_audits = {}
@@ -145,6 +149,7 @@ class StatsExporter(object):
         self._queue.put(('dossier', {
             'accountId': to_unicode(account_id),
             'playerName': to_unicode(player_name),
+            'login_serial': self.sessions.serial if self.sessions else None,
             'payload': sanitize_value(payload),
             'fullPayload': sanitize_value(full_payload) if full_payload is not None else None,
             'local_refresh': local_refresh,
@@ -196,6 +201,128 @@ class StatsExporter(object):
             'onDone': on_done,
         }))
 
+    def enqueue_aim_probe(self, aid, trace):
+        self._queue.put(('aim_probe', (aid, trace)))
+
+    def _save_aim_probe(self, aid, trace):
+        if not self.config.get_account_cfg(aid).get('localExport', True):
+            return
+        from .aim_probe import analyze
+        from . import preview
+        folder = self.config.get_account_dir(aid)
+        cfg = self.config.get_account_cfg(aid)
+        if trace.get('previewSchema'):
+            if not preview.enabled(cfg):
+                return
+            base = os.path.join(preview.directory(folder,trace['arenaUniqueID']), 'battle')
+            if os.path.isfile(base+'.json'):
+                return
+            preview.classify(trace)
+        else:
+            base = os.path.join(self.config.get_account_dir(aid), 'diagnostics',
+                            (('ares-r' if trace.get('isAres', True) else 'battle-r') + ('%d-' % (8 if trace.get('diagnosticRound')==8 else 7 if trace.get('diagnosticRound')==7 else 6))) + datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+        self._wait_if_paused()
+        try:
+            if trace.get('isAres', True):
+                analyze(trace)
+        except Exception as exc:
+            trace['analysisIssue'] = type(exc).__name__
+        self._wait_if_paused()
+        ensure_dir(os.path.dirname(base))
+        if trace.get('diagnosticRound') in (5,6,7,8):
+            try:
+                from . import battle_review
+                battle_review.summarize(trace,self._wait_if_paused)
+                preview.ammunition(trace)
+                if trace.get('diagnosticRound') in (6,7,8):
+                    from . import shot_review
+                    shot_review.analyze(trace,self._wait_if_paused)
+                    if trace.get('diagnosticRound') in (7,8):
+                        from . import round7
+                        round7.analyze(trace,self._wait_if_paused)
+            except Exception as exc:
+                trace['reviewIssue']=type(exc).__name__
+        if trace.get('diagnosticRound') == 8:
+            try:
+                from . import round8
+                round8.analyze(trace, self._wait_if_paused)
+            except Exception as exc:
+                trace['round8Issue'] = type(exc).__name__
+        streams = tuple(k for k in ('mechanics','samples','pose','events','scene','sceneEvents','frameIntervalsMs','costTimeline') if k in trace)
+        header = {k:v for k,v in trace.items() if k not in streams}
+        with io.open(base + '.json.tmp', 'w', encoding='utf-8') as out:
+            if header.pop('previewSchema',None):
+                out.write('{"previewSchema": 1, ')
+                out.write(to_unicode(json.dumps(header,ensure_ascii=False,allow_nan=False))[1:-1])
+            else:
+                out.write(to_unicode(json.dumps(header, ensure_ascii=False, allow_nan=False))[:-1])
+            for key in streams:
+                out.write(',"' + key + '":[')
+                rows = trace.get(key, [])
+                for start in range(0, len(rows), 128):
+                    self._wait_if_paused()
+                    if start:
+                        out.write(',')
+                    out.write(to_unicode(json.dumps(rows[start:start+128], allow_nan=False))[1:-1])
+                out.write(']')
+            out.write('}')
+        os.rename(base + '.json.tmp',base + '.json')
+        if trace.get('diagnosticRound') in (7,8):
+            try:
+                from . import battle_settlement
+                battle_settlement.update(self.config.get_account_dir(aid),trace.get('arenaUniqueID'),trace)
+            except Exception as exc:
+                self._log('local reconciliation failed '+type(exc).__name__)
+        if trace.get('diagnosticRound') in (5,6,7,8) and 'review' in trace:
+            try:
+                self._wait_if_paused()
+                view = battle_review.dataset(trace,'res/packages',self._wait_if_paused)
+                self._wait_if_paused()
+                result=None
+                result_path=os.path.join(os.path.dirname(base),'settlement.json')
+                if trace.get('previewSchema') and os.path.isfile(result_path):
+                    result=battle_settlement.load(result_path)
+                atomic_write_text(os.path.join(os.path.dirname(base),'replay.html') if trace.get('previewSchema') else base+'.html',battle_review.html([view],result))
+            except Exception as exc:
+                self._log('local battle review failed '+type(exc).__name__)
+        if trace.get('previewSchema'):
+            try:
+                preview.prune(folder,30 if cfg.get('expireReplay') else 0,self._wait_if_paused)
+                preview.upload(self,aid,trace,base+'.json')
+            except Exception as exc:
+                self._log('preview local only: '+type(exc).__name__)
+        if not trace.get('isAres', True):
+            return
+        lines = ['距离米,目标半径米,实测连发数,停火秒,循环秒,基础弹假设全穿DPM']
+        for entry in trace.get('distance10m', []):
+            idx = entry['cycleIndex']
+            cycle = trace['cycles'][idx] if idx is not None else {}
+            lines.append(','.join(to_unicode(x) if x is not None else '' for x in (
+                entry['meters'], entry['radius'], cycle.get('rounds'), cycle.get('rest'),
+                cycle.get('cycle'), entry.get('nominalDpm'))))
+        self._wait_if_paused()
+        atomic_write_text(os.path.join(os.path.dirname(base),'distances.csv') if trace.get('previewSchema') else base+'.csv', '\ufeff' + '\n'.join(lines))
+
+    def check_maps(self, aid):
+        self.map_owner = aid
+        if aid:
+            self._queue.put(('maps', (aid, None)))
+
+    def enqueue_vehicle_diagnostic(self, aid, version, rows, result, meta=None):
+        self._queue.put(('vehicle_diagnostic', (aid, version, rows, result, meta)))
+
+    def _save_vehicle_diagnostic(self, aid, version, rows, result, meta=None):
+        try:
+            from .vehicle_diagnostic import save
+            if not self.config.get_account_cfg(aid).get('localExport', True):
+                result['message'] = '履迹车辆诊断已跳过，本地导出已关闭。'
+                return
+            result['message'] = save(self.config.get_account_dir(aid), version, rows,
+                                     self._wait_if_paused, meta)
+        except Exception as exc:
+            result['message'] = '履迹车辆诊断写入失败：' + type(exc).__name__
+            raise
+
     def _run(self):
         try:
             if hasattr(self.config, 'initialize'):
@@ -213,14 +340,37 @@ class StatsExporter(object):
             self._wait_if_paused()
             kind, data = item
             try:
-                if kind == 'history':
+                if kind == 'activate_upload':
+                    aid,seq=data
+                    source=self.sessions.snapshot
+                    if source and source[0]==aid and self.sessions.active==aid and seq==self.sessions.serial:
+                        self._ensure_token_and_upload_dossier(aid,source[1].get('playerName',''),source[1],source[2])
+                        self.flush_pending(aid)
+                elif kind == 'session':
+                    aid, seq = data
+                    if self.sessions.open(aid,serial=seq):
+                        self.flush_pending(aid)
+                elif kind == 'maps':
+                    aid, steps = data
+                    cfg = self.config.get_account_cfg(aid)
+                    if (self.map_owner == aid and cfg.get('cloudUpload') and
+                            cfg.get('mapContribution') and cfg.get('token') and not self._stop.is_set()):
+                        if steps is None and aid not in self._map_checks:
+                            from .map_contribution import contribute
+                            self._map_checks.add(aid)
+                            steps = contribute(self, aid, os.getcwd(), {})
+                        if steps is not None:
+                            try:
+                                next(steps)
+                                self._queue.put(('maps', (aid, steps)))
+                            except StopIteration:
+                                pass
+                elif kind == 'vehicle_diagnostic':
+                    self._save_vehicle_diagnostic(*data)
+                elif kind == 'aim_probe':
+                    self._save_aim_probe(*data)
+                elif kind == 'history':
                     self._history_step(**data)
-                elif kind == 'dashboard':
-                    url = None
-                    try:
-                        url = self.request_jump_ticket_url(data['accountId'])
-                    finally:
-                        data['result'].put(url)
                 elif kind == 'dossier':
                     self.process_dossier(**data)
                 elif kind == 'disk':
@@ -290,6 +440,12 @@ class StatsExporter(object):
 
     def _scan_cache(self, aid, name):
         import base64
+        if self.config.get_account_cfg(aid).get('localExport',True):
+            from . import battle_settlement, preview
+            folder=self.config.get_account_dir(aid)
+            battle_settlement.retry(folder,self._wait_if_paused)
+            if self.config.get_account_cfg(aid).get('expireReplay'):
+                preview.prune(folder,30,self._wait_if_paused)
         appdata = os.environ.get('APPDATA')
         if not appdata or not name:
             return
@@ -428,6 +584,8 @@ class StatsExporter(object):
                     os.path.join(acct_dir, 'raw', '{0}.json'.format(arena_id)),
                     json.dumps(sanitize_value(results), ensure_ascii=False, indent=2),
                 )
+                from . import battle_settlement
+                battle_settlement.update(acct_dir,arena_id)
                 existing.add(arena_id)
                 self._seen_arenas.add((to_unicode(accountId), arena_id))
                 imported += 1
@@ -482,7 +640,9 @@ class StatsExporter(object):
         atomic_write_text(os.path.join(acct_dir, 'AGENTS.md'), md)
 
     def process_dossier(self, accountId, playerName, payload, gameVersion='', fullPayload=None,
-                        local_refresh=False, captured_at=None):
+                        local_refresh=False, captured_at=None, login_serial=None):
+        if self.sessions and login_serial is not None and login_serial!=self.sessions.serial:
+            local_refresh=True
         cfg = self.config.get_account_cfg(accountId)
         envelope = {
             'schemaVersion': '1.0',
@@ -499,6 +659,9 @@ class StatsExporter(object):
         self._last_dossier[accountId] = payload
         if fullPayload is not None:
             self._last_dossier_full[accountId] = fullPayload
+
+        if self.sessions and not local_refresh and fullPayload is not None:
+            self.sessions.capture(accountId,envelope,dict(envelope,eventType='dossier_full',payload=fullPayload))
 
         if cfg.get('localExport', True):
             acct_dir = ensure_dir(self.config.get_account_dir(accountId))
@@ -555,6 +718,11 @@ class StatsExporter(object):
             if raw is not None:
                 raw_path = os.path.join(acct_dir, 'raw', '{0}.json'.format(arena))
                 atomic_write_text(raw_path, json.dumps(raw, ensure_ascii=False, indent=2))
+                try:
+                    from . import battle_settlement
+                    battle_settlement.update(acct_dir,arena)
+                except Exception as exc:
+                    self._log('late reconciliation failed '+type(exc).__name__)
             self.regenerate_agents_md(accountId, playerName)
 
         if cfg.get('cloudUpload', False):
@@ -598,10 +766,19 @@ class StatsExporter(object):
         cfg = self.config.get_account_cfg(account_id)
         return {
             'localExport': bool(cfg.get('localExport', True)),
+            'tacticalReplay': bool(cfg.get('tacticalReplay', False)),
+            'shareDiagnostics': bool(cfg.get('shareDiagnostics', False)),
+            'expireReplay': bool(cfg.get('expireReplay', False)),
+            'vehicleDiagnostics': bool(cfg.get('vehicleDiagnostics', False)),
+            'mapContribution': bool(cfg.get('mapContribution', False)),
             'cloudUpload': bool(cfg.get('cloudUpload', False)),
             'anonymizeMarkdown': bool(cfg.get('anonymizeMarkdown', True)),
             'visibility': to_unicode(cfg.get('visibility', 'private')),
             'hasToken': bool(cfg.get('token')),
+            'sessionMode': self.sessions.current(account_id).get('mode') if self.sessions else None,
+            'sessionUntil': self.sessions.current(account_id).get('expiresAt') if self.sessions else None,
+            'grantId': self.sessions.current(account_id).get('grantId') if self.sessions else None,
+            'sessionMessage': self.sessions.message if self.sessions else '',
             'boundToEmail': bool(cfg.get('boundToEmail', False)),
             'boundEmail': to_unicode(cfg.get('boundEmail') or ''),
             'lastSyncAt': sync_label(cfg.get('lastSyncAt')),
@@ -695,21 +872,26 @@ class StatsExporter(object):
 
         dossier_latest = None
         dossier_full = None
-        acct_dir = self.config.get_account_dir(accountId)
-        latest_path = os.path.join(acct_dir, 'dossier_latest.json')
-        full_path = os.path.join(acct_dir, 'dossier_full.json')
-        if os.path.isfile(latest_path):
-            try:
-                with io.open(latest_path, 'r', encoding='utf-8') as f:
-                    dossier_latest = json.load(f)
-            except Exception:
-                pass
-        if os.path.isfile(full_path):
-            try:
-                with io.open(full_path, 'r', encoding='utf-8') as f:
-                    dossier_full = json.load(f)
-            except Exception:
-                pass
+        source = self.sessions.snapshot if self.sessions else None
+        if source and source[0] == accountId == self.sessions.active:
+            # 与本次自动核对共用同一对车库档案，避免读取旧导出或混用两次快照。
+            _, dossier_latest, dossier_full = source
+        else:
+            acct_dir = self.config.get_account_dir(accountId)
+            latest_path = os.path.join(acct_dir, 'dossier_latest.json')
+            full_path = os.path.join(acct_dir, 'dossier_full.json')
+            if os.path.isfile(latest_path):
+                try:
+                    with io.open(latest_path, 'r', encoding='utf-8') as f:
+                        dossier_latest = json.load(f)
+                except Exception:
+                    pass
+            if os.path.isfile(full_path):
+                try:
+                    with io.open(full_path, 'r', encoding='utf-8') as f:
+                        dossier_full = json.load(f)
+                except Exception:
+                    pass
 
         flushed = 0
         dossier_ok = False
@@ -758,14 +940,19 @@ class StatsExporter(object):
                     os.close(fd)
                 try:
                     cmd = [
-                        b'curl.exe', b'-sS', b'-m', str(int(timeout)).encode('ascii'),
+                        os.path.join(os.environ.get('SystemRoot', 'C:/Windows'), 'System32', 'curl.exe').encode('mbcs'), b'-q', b'-sS', b'-m', str(int(timeout)).encode('ascii'),
                         b'-X', b'POST',
                         b'-w', b'\n__BKWS_STATUS__:%{http_code}',
                         b'--data-binary', (b'@' + tmp_path.encode('mbcs') if PY2 and isinstance(tmp_path, unicode) else (b'@' + tmp_path.encode('utf-8'))),  # noqa: F821
                     ]
+                    # 通过匿名管道传递授权头，避免凭证出现在进程参数中。
+                    cmd.extend([b'-H',b'@-'])
+                    lines=[]
                     for k, v in (headers or {}).items():
                         hdr_line = '{0}: {1}'.format(to_unicode(k), to_unicode(v)).encode('utf-8')
-                        cmd.extend([b'-H', hdr_line])
+                        if b'\r' in hdr_line or b'\n' in hdr_line:
+                            raise ValueError('invalid header')
+                        lines.append(hdr_line)
                     cmd.append(to_unicode(url).encode('utf-8'))
                     # 隐藏 curl.exe 控制台 / Windows Terminal 弹窗
                     creationflags = 0x08000000  # CREATE_NO_WINDOW
@@ -778,12 +965,13 @@ class StatsExporter(object):
                         pass
                     proc = subprocess.Popen(
                         cmd,
+                        stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         creationflags=creationflags,
                         startupinfo=startupinfo,
                     )
-                    out, err = proc.communicate()
+                    out, err = proc.communicate(b'\n'.join(lines)+b'\n')
                     if proc.returncode == 0 and b'__BKWS_STATUS__:' in out:
                         body_part, status_part = out.rsplit(b'__BKWS_STATUS__:', 1)
                         code = int(status_part.strip())
@@ -806,6 +994,18 @@ class StatsExporter(object):
 
     def _ensure_token_and_upload_dossier(self, account_id, player_name, envelope, full_env=None, issues=None):
         cfg = self.config.get_account_cfg(account_id)
+        if self.sessions and not cfg.get('token'):
+            saved=self.config.saved_account_cfg(account_id)
+            if self.sessions.active!=account_id or not saved.get('cloudUpload'):
+                return False
+            if self.sessions.open(account_id):
+                cfg=self.config.get_account_cfg(account_id)
+                if not cfg.get('token'):
+                    return False
+            elif not self.sessions.new_account or saved.get('pairedOnly') or saved.get('token') or saved.get('deviceCredential'):
+                if issues is not None:
+                    issues.append(self.sessions.message or '等待本次登录的车库档案，战绩已保留在本机。')
+                return False
         if not cfg.get('token'):
             init_body = json.dumps({
                 'accountId': account_id,
@@ -818,7 +1018,10 @@ class StatsExporter(object):
             try:
                 status, text = self.http_post(url, init_body, {'Content-Type': 'application/json'}, self.config.data.get('timeoutSeconds', 10))
                 if status == 409:
-                    msg = '此账号已开通云端同步，但本机缺少原凭证。请退出游戏，检查 mods 下 configs_bak 中该账号的履迹配置。请勿分享配置文件。'
+                    msg = '该账号已在其他设备或旧配置中开通同步，本机缺少原凭证。战绩会保存在本机待补传。请勿将原设备的配置复制到网吧电脑。'
+                    if self.sessions:
+                        self.config.update_account_cfg(account_id,pairedOnly=True)
+                        msg = self.sessions.message = '该账号已开通上报。请回到车库，点击「立即检查上报」重新核对，无需复制原电脑配置。'
                     self._log('auth/init HTTP 409: missing local credential')
                     if issues is not None:
                         issues.append(msg)
@@ -828,6 +1031,8 @@ class StatsExporter(object):
                     token = data.get('token')
                     if token:
                         self.config.update_account_cfg(account_id, token=token)
+                        if self.sessions and not self.sessions.open(account_id):
+                            return False
                         self._mark_synced(account_id)
                         if full_env is not None:
                             return self._upload_signed(account_id, '/v1/dossier', {'dossier': envelope, 'full': full_env})
@@ -847,7 +1052,12 @@ class StatsExporter(object):
         if receipt is not None:
             receipt['message'] = '云端凭证未初始化'
         cfg = self.config.get_account_cfg(account_id)
+        if self.sessions and not cfg.get('token') and cfg.get('cloudUpload'):
+            self.sessions.open(account_id)
+            cfg=self.config.get_account_cfg(account_id)
         token = cfg.get('token')
+        if self.sessions and path in ('/v1/privacy','/v1/auth/unbind'):
+            token=self.config.saved_account_cfg(account_id).get('token') if token else None
         if not token:
             return False
         raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -870,6 +1080,12 @@ class StatsExporter(object):
                     check_import(payload['items'], json.loads(text))
                 self._mark_synced(account_id)
                 return True
+            if self.sessions and status==401 and 'SESSION_INVALID' in text:
+                with self.sessions.lock:
+                    if self.sessions.current(account_id).get('token')==token:
+                        self.sessions.session=None
+                        self.sessions.retry_at=float('inf')
+                        self.sessions.message='会话已撤销，请重新登录游戏或使用备用授权。'
             if receipt is not None:
                 receipt['message'] = '服务器返回 HTTP {0}'.format(status)
             if status == 401 and 'TOKEN_REVOKED' in text:
@@ -911,6 +1127,33 @@ class StatsExporter(object):
         if not lines:
             return 0
 
+        if self.sessions and self.sessions.current(account_id).get('mode')=='upload':
+            # 新电脑逐条核对回执。缺结算的项目留在原队列，不阻塞后续有效对局。
+            rest=[]
+            sent=0
+            for i,line in enumerate(lines):
+                if sent>=max_items or self.is_paused() or self._stop.is_set() or not self.sessions.current(account_id):
+                    rest.extend(lines[i:])
+                    break
+                try:
+                    item=json.loads(line)
+                    if not item.get('raw') or not item.get('summary'):
+                        rest.append(line)
+                        continue
+                    receipt={}
+                    if self._upload_signed(account_id,'/v1/battle',item,receipt):
+                        sent+=1
+                        self._record_battle(account_id,to_unicode(item['summary']['arenaUniqueID']),True,receipt['message'])
+                    else:
+                        rest.append(line)
+                        if 'HTTP 400' not in receipt.get('message',''):
+                            rest.extend(lines[i+1:])
+                            break
+                except (KeyError,ValueError,TypeError,AttributeError):
+                    rest.append(line)
+            if sent:
+                atomic_write_text(path,'\n'.join(rest)+('\n' if rest else ''))
+            return sent
         batch = lines[:max_items]
         rest = lines[max_items:]
         items = [json.loads(ln) for ln in batch]
@@ -939,21 +1182,49 @@ class StatsExporter(object):
 
     def enqueue_dashboard(self, account_id):
         result = queue_mod.Queue(1)
-        self._queue.put(('dashboard', {'accountId': account_id, 'result': result}))
+        # The hangar deduplicates clicks. Never wait behind replay imports or bulk uploads.
+        def fetch():
+            url = None
+            try:
+                if not self._stop.is_set() and not self.is_paused():
+                    url = self.request_jump_ticket_url(account_id)
+            except Exception as exc:
+                self._log('ticket worker error: {0}'.format(type(exc).__name__))
+            finally:
+                result.put(url)
+
+        worker = threading.Thread(target=fetch, name='bkws-login')
+        worker.daemon = True
+        try:
+            worker.start()
+            self._login_worker = worker
+        except RuntimeError:
+            self._log('ticket worker unavailable')
+            result.put(None)
         return result
 
     def request_jump_ticket_url(self, account_id):
         """换取一次性短时跳转票据 URL（wot.ly.run/#ticket=...），绝不暴露永久 Token。"""
         cfg = self.config.get_account_cfg(account_id)
+        if self.sessions and cfg.get('cloudUpload') and not cfg.get('token'):
+            self.sessions.open(account_id)
+            cfg=self.config.get_account_cfg(account_id)
         token = cfg.get('token')
+        if self.sessions:
+            # 用户主动一键登录须另用原设备凭证，上传令牌不能签发网页票据。
+            token=self.config.saved_account_cfg(account_id).get('token') if token else None
         if not token or not cfg.get('cloudUpload'):
+            self._log('ticket unavailable: missing credentials or upload disabled')
             return None
         path = '/v1/auth/ticket'
         raw = b''
         headers = sign_plugin_headers(account_id, token, 'POST', path, raw)
         url = self.config.data.get('ingestUrl', '').rstrip('/') + path
+        started = time.time()
         try:
-            status, text = self.http_post(url, raw, headers, self.config.data.get('timeoutSeconds', 10))
+            timeout = max(1, int(self.config.data.get('timeoutSeconds', 10)))
+            status, text = self.http_post(url, raw, headers, timeout)
+            self._log('ticket HTTP {0} in {1} ms'.format(status, int((time.time() - started) * 1000)))
             if status == 200:
                 ticket = json.loads(text).get('ticket')
                 if ticket and re.match(r'^wtk_[A-Za-z0-9_-]{32}\Z', ticket):
@@ -961,5 +1232,5 @@ class StatsExporter(object):
             elif status == 401 and 'TOKEN_REVOKED' in text:
                 self.config.update_account_cfg(account_id, cloudUpload=False, token='')
         except Exception as exc:
-            self._log('ticket error: {0}'.format(exc))
+            self._log('ticket error: {0}'.format(type(exc).__name__))
         return None

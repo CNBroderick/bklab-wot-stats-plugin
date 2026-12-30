@@ -1,0 +1,16 @@
+{
+  "builtAt": "2026-12-30T12:53:39Z",
+  "downloadUrl": "https://wot-cdn.ly.run/plugin/preview/0.0.9-rc2/e57c1101388f1739/bklab.wot.stats_0.0.9-rc2.wotmod",
+  "version": "0.0.9-rc2",
+  "size": 414025,
+  "wbp": {
+    "size": 191227,
+    "downloadUrl": "https://wot-cdn.ly.run/plugin/preview/0.0.9-rc2/e57c1101388f1739/bklab.wot.stats_0.0.9-rc2_2.4.2.2.wbp",
+    "sha256": "28b4fdc3b97f84ab998cb828991af0ee3e22d14b51a9658affff4c0b7a9ec1bc",
+    "fileName": "bklab.wot.stats_0.0.9-rc2_2.4.2.2.wbp"
+  },
+  "repoUrl": "https://github.com/CNBroderick/bklab-wot-stats-plugin",
+  "sha256": "e57c1101388f17390c9319ae17d13e14d7074f7497af25a3142de4fd854ce1a9",
+  "wotVersion": "2.4.2.2",
+  "fileName": "bklab.wot.stats_0.0.9-rc2.wotmod"
+}

@@ -25,6 +25,11 @@ DEFAULT_CONFIG = {
     'defaults': {
         'localExport': True,
         'cloudUpload': False,  # 隐私优先：需玩家显式开启云端上报
+        'tacticalReplay': False,
+        'shareDiagnostics': False,
+        'expireReplay': False,
+        'vehicleDiagnostics': False,
+        'mapContribution': False,
         'anonymizeMarkdown': True,
         'visibility': 'private',
     },
@@ -158,6 +163,14 @@ class PluginConfig(object):
         return os.path.join(self.get_export_root(), to_unicode(account_id))
 
     def get_account_cfg(self, account_id):
+        cfg = self.saved_account_cfg(account_id)
+        sessions = getattr(self, 'sessions', None)
+        if sessions:
+            cfg.pop('deviceCredential', None)
+            cfg['token'] = sessions.current(account_id).get('token', '') if cfg.get('cloudUpload') else ''
+        return cfg
+
+    def saved_account_cfg(self, account_id):
         aid = to_unicode(account_id)
         accts = self.data.setdefault('accounts', {})
         entry = accts.get(aid)

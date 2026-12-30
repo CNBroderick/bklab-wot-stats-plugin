@@ -169,6 +169,15 @@ SETTINGS_HTML = """<!doctype html>
       </span>
     </div>
     <div class="kv"><span class="k">云端凭证</span><span class="v" id="tokenState">-</span></div>
+    <div id="deviceArea" hidden>
+      <div id="deviceNote" class="row-desc"></div>
+      <div id="devicePair">
+        <p>登录游戏后自动核对档案并申请上报令牌。仅在核对失败时，可使用官网「账号管理 → 设备管理与备用授权」。</p>
+        <div class="actions"><input id="deviceCode" type="password" autocomplete="off" placeholder="粘贴 5 分钟授权码" maxlength="48" />
+          <button class="btn primary" id="pairDevice">授权此设备</button></div>
+      </div>
+      <button class="btn" id="forgetDevice" hidden>结束会话并忘记配对</button>
+    </div>
     <div class="row-desc" id="syncResult" role="status"></div>
     <div id="historyBox" hidden>
       <div class="row-desc">检查上报只同步档案和失败队列。历史补传会读取本账号的月度流水。</div>
@@ -192,9 +201,17 @@ SETTINGS_HTML = """<!doctype html>
     <div class="row">
       <div>
         <div>云端上报</div>
-        <div class="row-desc">开启后将战绩异步上报至 wot-ingest.ly.run（默认关闭）</div>
+        <div class="row-desc">默认关闭。换电脑后用同一游戏账号进入车库，在本机开启上报。显示「自动上报 · 只写」即可上传，查看云端战绩请另用已绑定邮箱登录官网。</div>
       </div>
       <label class="switch"><input type="checkbox" id="cloudUpload" /><span class="slider"></span></label>
+    </div>
+    <div class="row"><div><div>战术回放 · 预发布</div><div class="row-desc">需开启本地导出。记录双方可见位置、血量、射击、瞄准和性能数据。战后保存到本账号 tactical 目录。</div></div><label class="switch"><input type="checkbox" id="tacticalReplay" /><span class="slider"></span></label></div>
+    <div class="row"><div><div>自愿提交详细战斗 JSON</div><div class="row-desc">需开启战术回放和云端上报。后台允许时，战后将新对局的详细 JSON（含战斗编号、车辆实体编号、双方可见位置和战斗事件）关联账号发送至履迹私有存储，用于诊断。可随时关闭后续提交。</div></div><label class="switch"><input type="checkbox" id="shareDiagnostics" /><span class="slider"></span></label></div>
+    <div class="row"><div><div>仅保留最近 30 天回放</div><div class="row-desc">自动清理超过 30 天的预发布回放，保留普通战绩及旧 diagnostics。默认长期保留。</div></div><label class="switch"><input type="checkbox" id="expireReplay" /><span class="slider"></span></label></div>
+    <div class="row"><div><div>开发者选项 · 车库车辆诊断</div><div class="row-desc">下次进入车库后分批扫描车辆参数，仅保存至本机。</div></div><label class="switch"><input type="checkbox" id="vehicleDiagnostics" /><span class="slider"></span></label></div>
+    <div class="row">
+      <div><div>地图共建</div><div class="row-desc">自愿参与，需开启云端上报。车库内核对版本、地图编号与摘要，仅补传缺失的小地图 DDS 到私有存储。</div></div>
+      <label class="switch"><input type="checkbox" id="mapContribution" /><span class="slider"></span></label>
     </div>
     <div class="row">
       <div>
@@ -285,8 +302,13 @@ function render(s) {
   $("dir").textContent = s.accountDir || "-";
   currentDir = s.accountDir || "";
   renderSync(s);
-  $("tokenState").textContent = s.hasToken ? "已初始化" : "未初始化";
   $("localExport").checked = !!s.localExport;
+  $("tacticalReplay").checked = !!s.tacticalReplay;
+  $("shareDiagnostics").checked = !!s.shareDiagnostics;
+  $("expireReplay").checked = !!s.expireReplay;
+  $("vehicleDiagnostics").checked = !!s.vehicleDiagnostics;
+  $("shareDiagnostics").disabled = !(s.localExport && s.tacticalReplay && s.cloudUpload);
+  $("mapContribution").checked = !!s.mapContribution;
   $("cloudUpload").checked = !!s.cloudUpload;
   $("anonymizeMarkdown").checked = !!s.anonymizeMarkdown;
   $("btnSync").style.display = s.cloudUpload ? "inline-block" : "none";
@@ -305,6 +327,20 @@ function render(s) {
 }
 
 function renderSync(s) {
+  $("tokenState").textContent = ({primary:"原设备",upload:"自动上报 · 只写",temporary:"临时设备",remember:"已记住的设备"})[s.sessionMode] || (s.hasToken?"已连接":"未连接");
+  $("deviceArea").hidden=!s.cloudUpload;
+  $("devicePair").hidden=!!s.hasToken || !s.sessionMessage;
+  $("forgetDevice").hidden=!s.grantId;
+  $("deviceNote").textContent=s.sessionUntil ? "会话最晚到期 "+new Date(s.sessionUntil).toLocaleString()+(s.grantId ? " · 仅上报 · 设备编号 "+s.grantId : "") : (s.sessionMessage||"正在等待车库档案，登录后自动申请只写令牌。");
+  const paired=!!s.grantId;
+  $("fullHistory").dataset.requireRaw=s.sessionMode==="upload"?"1":"0";
+  $("forgetDevice").textContent=s.sessionMode==="upload"?"结束本次上报并关闭同步":"结束会话并忘记配对";
+  $("btnCopyLogin").disabled=paired;
+  $("btnWeb").textContent=paired?"打开履迹网站":"履迹网站 · 一键登录";
+  $("btnUnbind").disabled=paired;
+  $("mapContribution").disabled=paired;
+  document.querySelectorAll("#visGroup button").forEach(b=>b.disabled=paired);
+
   $("lastSync").textContent = s.lastSyncAt || "从未同步";
   $("pending").textContent = (s.pendingCount || 0) + " 场";
   const ids = s.pendingResults || [];
@@ -339,7 +375,7 @@ async function refresh() {
   else toast(d.message || "获取状态失败", "err");
 }
 
-["localExport", "cloudUpload", "anonymizeMarkdown"].forEach((id) => {
+["localExport", "cloudUpload", "mapContribution", "tacticalReplay", "shareDiagnostics", "expireReplay", "vehicleDiagnostics", "anonymizeMarkdown"].forEach((id) => {
   $(id).addEventListener("change", async () => {
     const d = await api("/api/update", { [id]: $(id).checked });
     if (d.ok) { render(d); toast(d.message || "已保存", "ok"); }
@@ -357,6 +393,10 @@ document.querySelectorAll("#visGroup button").forEach((b) => {
 
 $("btnHistory").addEventListener("click", async () => {
   const full = $("fullHistory").checked;
+  if(!full && $("fullHistory").dataset.requireRaw==="1"){
+    toast("自动上报设备需要完整结算进行核对。请选择包含完整结算，或在原电脑补传摘要。","err");
+    return;
+  }
   const scope = full ? "单场摘要和完整结算（含队友及对手信息）" : "单场摘要";
   if (!confirm("确认补传账号 " + historyAccount + " 的" + scope + "？当前设置为 " + historyVisibility + "。public 允许其他登录用户读取已上传的完整结算。")) return;
   $("btnHistory").disabled = true;
@@ -366,6 +406,18 @@ $("btnHistory").addEventListener("click", async () => {
   } finally { await refresh(); }
 });
 
+async function deviceAction(action){
+  const code=$("deviceCode").value.trim();
+  $("deviceCode").value="";
+  $("pairDevice").disabled=true;
+  try{
+    const r=await api("/api/action",{action,code,accountId:historyAccount});
+    toast(r.message,r.ok?"ok":"err");
+    await refresh();
+  }finally{$("pairDevice").disabled=false}
+}
+$("pairDevice").onclick=()=>deviceAction("pair_device");
+$("forgetDevice").onclick=()=>deviceAction("forget_device");
 $("btnSync").addEventListener("click", async () => {
   $("btnSync").disabled = true;
   $("syncResult").textContent = "正在检查并上报数据，请稍候...";

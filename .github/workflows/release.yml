@@ -9,28 +9,66 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: 验证国服插件及版本
+        with:
+          persist-credentials: false
+      - name: 区分正式版和预发布版，校验版本与下载地址
+        shell: bash
         run: |
-          set -eu
-          test "$GITHUB_REF_NAME" = "v$(jq -r .version release.json)"
-          docker run --rm -v "$PWD:/work" -w /work python:2.7-slim python -m unittest discover -s tests -p 'test_*.py'
-          file="bklab.wot.stats_${GITHUB_REF_NAME#v}.wotmod"
-          test "$file" = "$(jq -r .fileName release.json)"
-          curl -fsS --connect-timeout 8 --max-time 20 --retry 2 "https://wot-cdn.ly.run/plugin/releases/$file" -o "$file"
-          echo "$(jq -r .sha256 release.json)  $file" | sha256sum -c -
-          unzip -t "$file"
-          wbp="bklab.wot.stats_${GITHUB_REF_NAME#v}_$(jq -r .wotVersion release.json).wbp"
-          test "$wbp" = "$(jq -r .wbp.fileName release.json)"
-          curl -fsS --connect-timeout 8 --max-time 20 --retry 2 "https://wot-cdn.ly.run/plugin/releases/$wbp" -o "$wbp"
-          echo "$(jq -r .wbp.sha256 release.json)  $wbp" | sha256sum -c -
-          unzip -t "$wbp"
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc[1-9][0-9]*$ ]]; then
+            manifest=preview.json
+            sha=$(jq -er .sha256 "$manifest")
+            base="https://wot-cdn.ly.run/plugin/preview/$version/${sha:0:16}"
+            test -s "docs/releases/$version.md"
+          elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            cp release.json latest.json
+            manifest=latest.json
+            base=https://wot-cdn.ly.run/plugin/releases
+          else
+            echo '不支持的版本标签' >&2
+            exit 1
+          fi
+          client=$(jq -er .wotVersion "$manifest")
+          [[ "$client" =~ ^[0-9]+(\.[0-9]+){3}$ ]]
+          file="bklab.wot.stats_$version.wotmod"
+          wbp="bklab.wot.stats_${version}_$client.wbp"
+          jq -e --arg version "$version" --arg base "$base" --arg file "$file" --arg wbp "$wbp" '
+            .version == $version and .fileName == $file and .wbp.fileName == $wbp and
+            .downloadUrl == ($base + "/" + $file) and .wbp.downloadUrl == ($base + "/" + $wbp) and
+            (.sha256 | test("^[0-9a-f]{64}$")) and (.wbp.sha256 | test("^[0-9a-f]{64}$"))
+          ' "$manifest"
+          echo "manifest=$manifest" >> "$GITHUB_ENV"
+      - name: Python 2.7 回归测试
+        run: docker run --rm -v "$PWD:/work" -w /work python:2.7-slim python -B -m unittest discover -s tests -p 'test_*.py'
+      - name: 验证国服 CDN 两种安装包
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=$(jq -r .fileName "$manifest")
+          wbp=$(jq -r .wbp.fileName "$manifest")
+          for item in . .wbp; do
+            name=$(jq -r "$item | .fileName" "$manifest")
+            curl -fsS --connect-timeout 8 --max-time 30 --retry 3 "$(jq -r "$item | .downloadUrl" "$manifest")" -o "$name"
+            echo "$(jq -r "$item | .sha256" "$manifest")  $name" | sha256sum -c -
+            unzip -tq "$name"
+          done
           unzip -p "$wbp" "Files/$file" | cmp - "$file"
-          cp release.json latest.json
+          diff --strip-trailing-cr meta.xml <(unzip -p "$file" meta.xml)
       - name: 发布与国服 CDN 一致的安装包
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
+          set -euo pipefail
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             exit 0
           fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "履迹 · 战绩助手 $GITHUB_REF_NAME" *.wotmod *.wbp latest.json
+          if [[ "$manifest" == preview.json ]]; then
+            options=(--prerelease --latest=false --notes-file "docs/releases/${GITHUB_REF_NAME#v}.md")
+          else
+            options=(--generate-notes)
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag "${options[@]}" \
+            --title "履迹 · 战绩助手 $GITHUB_REF_NAME" \
+            "$(jq -r .fileName "$manifest")" "$(jq -r .wbp.fileName "$manifest")" "$manifest"

@@ -35,5 +35,10 @@ class TestWbp(unittest.TestCase):
             self.assertEqual(root.findtext('ID'), WBP_ID)
             self.assertEqual(root.findtext('Version'), '2.4.2.2')
             self.assertEqual(root.findtext('Name'), '履迹战绩助手 v1.2.3')
+            summary = root.findtext('Summary')
+            self.assertIn('扫描我的战绩文件夹', summary)
+            self.assertIn('净赚的银币最多', summary)
+            for text in ('默认仅存本机', '场均净收益', '打开目录', 'https://wot.ly.run/import'):
+                self.assertIn(text, summary)
             self.assertEqual(root.find('EscapePath/File').get('Name'), 'mods\\2.4.2.2\\' + name)
         self.assertRaises(ValueError, build_wbp, package, '1.2.3', '../bad')

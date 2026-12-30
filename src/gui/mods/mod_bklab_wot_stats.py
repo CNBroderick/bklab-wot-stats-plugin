@@ -531,7 +531,8 @@ def _notify_ready(acct_dir):
         '<a href="event:bklab:open_settings"><b>[插件设置]</b></a>\n\n'
         '<a href="event:bklab:open_web"><b>[履迹网站 · 一键登录]</b></a>\n\n'
         '<a href="event:bklab:copy_login"><b>[复制登录链接 · 60秒]</b></a>\n\n'
-        '<a href="event:bklab:offline"><b>[下载离线版]</b></a>'
+        '<a href="event:bklab:offline"><b>[下载离线版]</b></a>\n\n'
+        '<a href="event:bklab:feedback"><b>[意见反馈]</b></a>'
     ).format(__version__, acct_dir)
     _notify(msg)
 
@@ -571,7 +572,7 @@ def _settings_update(body):
         aid, name = _last_identity
     if not aid:
         return {'ok': False, 'message': '尚未获取当前账号'}
-    allowed = ('localExport', 'cloudUpload', 'anonymizeMarkdown', 'visibility')
+    allowed = ('localExport', 'cloudUpload', 'mapContribution', 'tacticalReplay', 'shareDiagnostics', 'expireReplay', 'vehicleDiagnostics', 'anonymizeMarkdown', 'visibility')
     updates = {}
     for k in allowed:
         if k in body:
@@ -581,7 +582,17 @@ def _settings_update(body):
             else:
                 updates[k] = bool(body[k])
     if updates:
+        cfg = dict(_config.get_account_cfg(aid), **updates)
+        if not (cfg.get('tacticalReplay') and cfg.get('localExport', True) and cfg.get('cloudUpload')):
+            updates['shareDiagnostics'] = False
         _config.update_account_cfg(aid, **updates)
+        if 'cloudUpload' in updates and getattr(_exporter,'sessions',None):
+            if not updates['cloudUpload']:
+                _exporter.sessions.leave(aid,keep_snapshot=True)
+            elif _in_hangar:
+                _exporter.sessions.enter(aid,activate=True)
+        if _in_hangar and _exporter and (updates.get('mapContribution') or updates.get('cloudUpload')):
+            _exporter.check_maps(aid)
         if 'anonymizeMarkdown' in updates:
             _exporter.enqueue_regenerate_md(aid, name)
         if 'visibility' in updates:
@@ -598,6 +609,19 @@ def _settings_action(body):
     if not aid:
         aid, name = _last_identity
     act = body.get('action', '')
+    if act in ('pair_device','forget_device') and aid:
+        if not _in_hangar or body.get('accountId')!=aid or not _config.get_account_cfg(aid).get('cloudUpload'):
+            return {'ok':False,'message':'请在车库开启云端上报并刷新设置'}
+        sessions=_exporter.sessions
+        if act=='forget_device':
+            sessions.leave(aid,keep_snapshot=True)
+            _config.update_account_cfg(aid,deviceCredential='',cloudUpload=False,shareDiagnostics=False)
+            return {'ok':True,'message':'本次会话已结束，本机云端上报已关闭。'}
+        code=to_unicode(body.get('code') or '').strip()
+        if not code or not sessions.open(aid,code=code):
+            return {'ok':False,'message':sessions.message or '未能授权，请检查账号与授权码'}
+        _exporter._queue.put(('session',(aid,sessions.serial)))
+        return {'ok':True,'message':'设备授权成功，正在补传本账号的待传战绩。'}
     if act == 'upload_history' and aid:
         cfg = _config.get_account_cfg(aid)
         if (body.get('accountId') != aid or body.get('visibility') != cfg.get('visibility') or
@@ -616,6 +640,10 @@ def _settings_action(body):
         _exporter.manual_sync_check(aid, name, onDone=lambda ok, m: res_holder.update({'ok': ok, 'msg': m}))
         return {'ok': res_holder['ok'], 'message': res_holder['msg']}
     if act in ('open_web', 'copy_login'):
+        if aid and getattr(_exporter,'sessions',None) and _exporter.sessions.current(aid).get('grantId'):
+            if act=='copy_login':
+                return {'ok':False,'message':'配对设备仅允许战绩上报，请使用官网登录。'}
+            return {'ok':True,'url':'https://wot.ly.run/login'}
         if aid and _config.get_account_cfg(aid).get('cloudUpload'):
             url = _exporter.request_jump_ticket_url(aid)
             if _current_identity()[0] != aid or not _config.get_account_cfg(aid).get('cloudUpload'):
@@ -664,6 +692,8 @@ def _handle_bklab_action(action_name):
         open_web_dashboard()
     elif action_name == 'bklab:offline':
         _open_url_in_browser('https://wot.ly.run/offline.html')
+    elif action_name == 'bklab:feedback':
+        _open_url_in_browser('https://wot.ly.run/feedback')
     elif action_name == 'bklab:check_sync' and aid:
         _notify('正在检查数据上报状态...')
         _exporter.enqueue_manual_sync(aid, name, on_done=lambda _ok, m: _notify(m))
@@ -676,7 +706,12 @@ def _handle_bklab_action(action_name):
         _show_settings_panel()
     elif action_name == 'bklab:toggle_upload' and aid:
         cur = bool(_config.get_account_cfg(aid).get('cloudUpload', False))
-        _config.update_account_cfg(aid, cloudUpload=not cur)
+        _config.update_account_cfg(aid, cloudUpload=not cur, shareDiagnostics=False)
+        if getattr(_exporter,'sessions',None):
+            if cur:
+                _exporter.sessions.leave(aid,keep_snapshot=True)
+            else:
+                _exporter.sessions.enter(aid,activate=True)
         _show_settings_panel()
     elif action_name == 'bklab:toggle_anon' and aid:
         cur = bool(_config.get_account_cfg(aid).get('anonymizeMarkdown', True))
@@ -806,6 +841,8 @@ def _on_dossier_ready(reason='event'):
     if 'wtr' in summary and isinstance(full_dossier, dict):
         full_dossier['wtr'] = summary['wtr']
     if hasattr(_exporter, 'settlements'):
+        if getattr(_exporter,'sessions',None):
+            _exporter.sessions.enter(aid)
         _exporter.settlements.track(aid)
     _dossier_exported_for.add(aid)
     _rating_baselines[aid] = summary
@@ -972,6 +1009,19 @@ def _register_avatar(generation, attempt=0):
         import BattleReplay
         playing = getattr(getattr(BattleReplay, 'g_replayCtrl', None), 'isPlaying', False)
         if (playing() if callable(playing) else playing):
+            if os.environ.get('LUJI_R7_PROFILE'):
+                try:
+                    from bklab_wot_stats import replay_benchmark
+                    avatar=BigWorld.player()
+                    roster=getattr(getattr(avatar,'arena',None),'vehicles',{}) or {}
+                    own=roster.get(getattr(avatar,'playerVehicleID',None),{}) or {}
+                    owner=to_unicode(getattr(avatar,'databaseID',None) or own.get('accountDBID') or '')
+                    if owner.isdigit() and int(owner)>0 and _exporter.config.get_account_cfg(owner).get('localExport',True):
+                        replay_benchmark.begin(BigWorld,_exporter,owner)
+                    elif not owner and attempt<30:
+                        BigWorld.callback(1.,lambda:_register_avatar(generation,attempt+1))
+                except Exception as exc:
+                    _log('replay diagnostics unavailable '+type(exc).__name__)
             return
     except ImportError:
         pass
@@ -981,6 +1031,20 @@ def _register_avatar(generation, attempt=0):
     aid = to_unicode(getattr(player, 'databaseID', None) or _last_identity[0] or '')
     if arena and aid:
         _exporter.settlements.track(aid, arena)
+        from bklab_wot_stats import preview
+        cfg = _exporter.config.get_account_cfg(aid)
+        if preview.enabled(cfg):
+            try:
+                from bklab_wot_stats import aim_probe
+                trace = {'diagnosticRound': 8, 'arenaUniqueID': arena, 'pluginVersion': __version__,
+                         'previewSchema': 1, 'shareAtStart': preview.consent(cfg)}
+                if _aim_session:
+                    _aim_session[1].close()
+                recorder = aim_probe.start(BigWorld, lambda: generation == _battle_generation and not _in_hangar
+                                and bool(_aim_session) and _aim_session[-1] is trace, trace)
+                _aim_session[:] = [aid, recorder, trace]
+            except Exception as exc:
+                _log('aim diagnostic unavailable ' + type(exc).__name__)
         _log('tracking battle arena={0}'.format(arena))
     elif attempt < 6:
         BigWorld.callback(1.0, lambda: _register_avatar(generation, attempt + 1))
@@ -989,7 +1053,8 @@ def _register_avatar(generation, attempt=0):
 
 
 def _on_avatar_become_player():
-    global _in_hangar, _battle_generation
+    global _in_hangar, _battle_generation, _dashboard_pending
+    _dashboard_pending = None
     _in_hangar = False
     _battle_generation += 1
     if _exporter is not None:
@@ -999,16 +1064,116 @@ def _on_avatar_become_player():
             _register_avatar(_battle_generation)
 
 
+_diagnostic_results = {}
+_aim_session = []
+_diagnostic_ticket = 0
+
+
+def _schedule_vehicle_diagnostic():
+    # 每次启动每个账号只完成一次。中途进战斗则丢弃未完成的扫描，下次回车库重试。
+    global _diagnostic_ticket
+    _diagnostic_ticket += 1
+    ticket, generation, worker = _diagnostic_ticket, _battle_generation, _exporter
+
+    def active():
+        return (_in_hangar and _diagnostic_ticket == ticket and generation == _battle_generation
+                and worker is not None and worker is _exporter and not worker.is_paused())
+
+    def start(retries=3):
+        if not active():
+            return
+        try:
+            aid = _current_identity()[0]
+            if not aid:
+                raise ValueError('account not ready')
+            if aid in _diagnostic_results:
+                notify_result(aid)
+                return
+            cfg = worker.config.get_account_cfg(aid)
+            if not cfg.get('localExport', True) or not cfg.get('vehicleDiagnostics'):
+                return
+            from items import vehicles
+            from bklab_wot_stats.vehicle_diagnostic import capture
+            from bklab_wot_stats.vehicle_probe import Context
+            items = dependency.instance(IItemsCache).items
+            context = Context(items, vehicles)
+            catalog = items.getVehicles()
+            if not catalog:
+                raise ValueError('empty vehicle list')
+            played = None
+            try:
+                history = items.getAccountDossier().getTotalStats().getVehicles()
+                if isinstance(history, dict) and history:
+                    played = set(int(cd) for cd in history)
+            except Exception:
+                pass
+            pending = list(catalog.items())
+            rows = []
+
+            def step():
+                try:
+                    if not active() or _current_identity()[0] != aid:
+                        return
+                    deadline = time.time() + 0.002
+                    for _ in range(6):
+                        cd, vehicle = pending.pop()
+                        rows.append(capture(cd, vehicle, vehicles.getVehicleType, played, context))
+                        if not pending or time.time() >= deadline:
+                            break
+                    if pending:
+                        BigWorld.callback(0.03, step)
+                        return
+                    result = {}
+                    worker.enqueue_vehicle_diagnostic(aid, _game_version(), rows, result, context.meta)
+                    _diagnostic_results[aid] = result
+                    notify_result(aid)
+                except Exception as exc:
+                    _notify('履迹车辆诊断中断：' + type(exc).__name__)
+
+            _notify('履迹第四轮诊断：正在车库复查 {0} 辆车的装填、热量与装甲位置，仅在本地保存。'.format(len(pending)))
+            step()
+        except Exception as exc:
+            if retries:
+                BigWorld.callback(5.0, lambda: start(retries - 1))
+            else:
+                _notify('履迹车辆诊断启动失败：' + type(exc).__name__)
+
+    def notify_result(aid):
+        if not active() or _current_identity()[0] != aid:
+            return
+        result = _diagnostic_results[aid]
+        if result.get('notified'):
+            return
+        if 'message' not in result:
+            BigWorld.callback(1.0, lambda: notify_result(aid))
+            return
+        _notify(result['message'])
+        result['notified'] = True
+
+    BigWorld.callback(12.5, start)
+
+
 def _on_account_show_gui(_ctx):
     global _in_hangar, _hangar_since
     _in_hangar = True
     _hangar_since = time.time()
     aid, _ = _current_identity()
     if aid and _exporter:
+        if getattr(_exporter,'sessions',None):
+            _exporter.sessions.enter(aid)
         _exporter.settlements.track(aid)
     if _exporter is not None and _exporter.is_paused():
         _exporter.resume()
         _log('returned to hangar: background worker resumed')
+    if _aim_session:
+        owner, recorder, trace = _aim_session
+        recorder.close()
+        del _aim_session[:]
+        if owner == aid and _exporter and trace.get('vehicle'):
+            trace['gameVersion'] = _game_version()
+            _exporter.enqueue_aim_probe(owner, trace)
+    if _exporter:
+        _exporter.check_maps(aid)
     _log('event: onAccountShowGUI')
     _install_live_battle_cache_hook()
     if IN_GAME:
@@ -1019,6 +1184,7 @@ def _on_account_show_gui(_ctx):
             BigWorld.callback(10.0, lambda: _on_dossier_ready('callback_10s'))
             BigWorld.callback(4.0, lambda: _flush_pending_battles('hangar_4s'))
             BigWorld.callback(12.0, _check_update)
+            _schedule_vehicle_diagnostic()
         except Exception:
             _on_dossier_ready('onAccountShowGUI')
             _flush_pending_battles('onAccountShowGUI')
@@ -1171,11 +1337,18 @@ def open_web_dashboard(copy_only=False):
     global _dashboard_pending
     aid, _ = _current_identity()
     home = _config.data.get('webUrl') or 'https://wot.ly.run'
+    if aid and getattr(_exporter,'sessions',None) and _exporter.sessions.current(aid).get('grantId'):
+        _notify('配对设备仅允许战绩上报，请使用官网登录。')
+        if not copy_only:
+            _open_url_in_browser('https://wot.ly.run/login')
+        return
     if not aid or not _config.get_account_cfg(aid).get('cloudUpload'):
         if copy_only:
             _notify('请先登录游戏并在插件设置中开启云端上报。')
             return
         _open_url_in_browser(home)
+        return
+    if not _in_hangar:
         return
     if _dashboard_pending and _dashboard_pending[0] == aid:
         return
@@ -1195,12 +1368,18 @@ def open_web_dashboard(copy_only=False):
             BigWorld.callback(0.15, _open_when_ready)
             return
         _dashboard_pending = None
-        url = None if result.empty() else result.get_nowait()
+        expired = result.empty()
+        if expired:
+            _log('ticket deadline exceeded')
+        url = None if expired else result.get_nowait()
         if not url or not _config.get_account_cfg(aid).get('cloudUpload'):
+            reason = '登录请求超时' if expired else '未能获取登录票据'
+            if not _config.get_account_cfg(aid).get('cloudUpload'):
+                reason = '云端上报已关闭'
             if copy_only:
-                _notify('未能生成登录链接，请检查云端同步后重试。')
+                _notify(reason + '，未复制登录链接。')
                 return
-            _notify('未能一键登录，已改为打开首页。请在插件设置中检查云端同步。')
+            _notify('未能一键登录，已改为打开首页。' + reason + '，请稍后重试。')
             url = home
         if copy_only:
             try:
@@ -1213,8 +1392,7 @@ def open_web_dashboard(copy_only=False):
             return
         _open_url_in_browser(url)
 
-    _notify('正在获取履迹网站登录票据…')
-    _open_when_ready()
+    BigWorld.callback(0.15, _open_when_ready)
 
 
 def _on_service_channel_message(_clientID, message):
@@ -1245,13 +1423,26 @@ def _unsubscribe_service_channel():
         pass
 
 
+def _plugin_disconnect(*args, **kwargs):
+    global _last_identity, _in_hangar
+    if _exporter and getattr(_exporter,'sessions',None):
+        _exporter.sessions.leave()
+    _dossier_exported_for.clear()
+    _last_identity = (None,None)
+    _in_hangar = False
+
+
 def init():
     global _config, _exporter
     _config = PluginConfig(user_config_path(), legacy_path=_CONFIG_PATH)
     _exporter = StatsExporter(_config, logger=_log)
+    from bklab_wot_stats.plugin_sessions import PluginSessions
+    _exporter.sessions = PluginSessions(_exporter)
     _exporter.start()
     if IN_GAME:
         _show_battle_notice(_exporter)
+        if hasattr(g_playerEvents,'onDisconnected'):
+            g_playerEvents.onDisconnected += _plugin_disconnect
         g_playerEvents.onDossiersResync += _on_dossier_ready
         g_playerEvents.onAccountShowGUI += _on_account_show_gui
         g_playerEvents.onAvatarBecomePlayer += _on_avatar_become_player
@@ -1272,6 +1463,15 @@ def fini():
     global _dashboard_pending, _in_hangar
     _in_hangar = False
     _dashboard_pending = None
+    if _aim_session:
+        _aim_session[1].close()
+        del _aim_session[:]
+    if os.environ.get('LUJI_R7_PROFILE'):
+        try:
+            from bklab_wot_stats import replay_benchmark
+            replay_benchmark.finish()
+        except Exception as exc:
+            _log('replay performance shutdown '+type(exc).__name__)
     if IN_GAME:
         try:
             _flush_pending_battles('fini')
@@ -1281,6 +1481,8 @@ def fini():
         _uninstall_notification_action_hook()
         _uninstall_battle_results_cache_hook()
         try:
+            if hasattr(g_playerEvents,'onDisconnected'):
+                g_playerEvents.onDisconnected -= _plugin_disconnect
             g_playerEvents.onDossiersResync -= _on_dossier_ready
             g_playerEvents.onAccountShowGUI -= _on_account_show_gui
             g_playerEvents.onAvatarBecomePlayer -= _on_avatar_become_player
@@ -1299,6 +1501,7 @@ def fini():
             items_cache.onSyncCompleted -= _on_items_sync_completed
         except Exception:
             pass
+    _plugin_disconnect()
     if _settings_server is not None:
         _settings_server.stop()
     if _exporter is not None:

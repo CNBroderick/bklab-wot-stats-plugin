@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -64,8 +65,8 @@ WBP_ID = 'B51B3292073D48D486E5CAC76EB921A3'
 
 
 def build_wbp(package, version, client):
-    if not re.match(r'^\d+\.\d+\.\d+\Z', version) or not re.match(r'^\d+(?:\.\d+){3}\Z', client):
-        raise ValueError('Expected numeric mod and client versions')
+    if not re.match(r'^\d+\.\d+\.\d+(?:-rc[1-9]\d*)?\Z', version) or not re.match(r'^\d+(?:\.\d+){3}\Z', client):
+        raise ValueError('Invalid mod or client version')
     mod = 'bklab.wot.stats_{0}.wotmod'.format(version)
     if os.path.basename(package) != mod:
         raise ValueError('Unexpected mod filename')
@@ -78,7 +79,9 @@ def build_wbp(package, version, client):
   <Version>{2}</Version>
   <Author>Broderick</Author>
   <Url><![CDATA[https://wot.ly.run/]]></Url>
-  <Summary><![CDATA[自动导出战绩，支持云端同步、一键登录、战斗详情和银币分析。默认仅保存在本机。]]></Summary>
+  <Summary><![CDATA[每场结算后自动保存战绩，默认仅存本机。按战车和地图看胜率、均伤，还能按场均净收益找出最赚银币的车。
+也可以让能读取本地文件的 AI 帮你复盘：“扫描我的战绩文件夹，看看哪一场打出的伤害最高，哪一场净赚的银币最多？我当时开的分别是哪辆坦克？”
+在车库通知中心点履迹的“打开目录”，到 https://wot.ly.run/import 导入账号文件夹即可分析，无需登录。也可在游戏内开启云端同步和一键登录。]]></Summary>
   <EscapePath>
     <File Name="mods\\{2}\\{3}"/>
   </EscapePath>
@@ -98,6 +101,8 @@ def build_wbp(package, version, client):
 
 def build(version=DEFAULT_VERSION, wot_version='1.x.x.x', install=True):
     setting = os.path.join(ROOT, 'install-dir.local.txt')
+    if '-rc' in version and '--preview' not in sys.argv:
+        raise ValueError('Release candidates require --preview')
     if version != DEFAULT_VERSION:
         raise ValueError('Version must match meta.xml')
     folder = None
@@ -143,12 +148,16 @@ def build(version=DEFAULT_VERSION, wot_version='1.x.x.x', install=True):
         'wbp': build_wbp(out_path, version, wot_version),
         'wotVersion': wot_version,
         'fileName': mod_name,
+        'builtAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(os.path.getmtime(out_path))),
         'downloadUrl': 'https://wot-cdn.ly.run/plugin/releases/{0}'.format(mod_name),
         'sha256': digest,
         'size': os.path.getsize(out_path),
         'repoUrl': 'https://github.com/CNBroderick/bklab-wot-stats-plugin',
     }
-    latest_path = os.path.join(DIST, 'latest.json')
+    if '--preview' in sys.argv:
+        for item in (latest, latest['wbp']):
+            item['downloadUrl'] = item['downloadUrl'].replace('/releases/', '/preview/'+version+'/'+digest[:16]+'/')
+    latest_path = os.path.join(DIST, 'preview.json' if '--preview' in sys.argv else 'latest.json')
     with open(latest_path, 'w') as f:
         json.dump(latest, f, indent=2)
     print('[build] {0} ({1} bytes) sha256={2}'.format(mod_name, latest['size'], digest))
@@ -158,5 +167,7 @@ def build(version=DEFAULT_VERSION, wot_version='1.x.x.x', install=True):
 
 
 if __name__ == '__main__':
-    args = [a for a in sys.argv[1:] if a != '--package-only']
+    if '--preview' in sys.argv:
+        DIST = os.path.join(DIST, 'preview', DEFAULT_VERSION)
+    args = [a for a in sys.argv[1:] if a not in ('--package-only', '--preview')]
     build(*args, install='--package-only' not in sys.argv)
